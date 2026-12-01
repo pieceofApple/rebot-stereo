@@ -1,0 +1,258 @@
+# rebot-stereo
+
+真实双目相机的测距 / 深度 / 点云 / 交互测量工具集。
+
+核心链路：
+
+```text
+左目 SGBM  ->  米制视差
+单目先验   ->  连续深度（Depth Anything V2）
+refined    ->  mono 骨架 + 双目低频校正
+左目 Q     ->  点云 / XYZ / 两点距离
+```
+
+右目只用于视差匹配和左右一致性检查，所有测量以**左目相机坐标系**为基准。
+
+## 功能
+
+- 实时深度图、点云、四视图
+- 单目先验 + 双目融合，深度连续、轮廓清晰
+- 网页交互测量：点击测深度、两点测直线距离、直尺校验
+- YOLO 实例分割，点实例直接测中心深度
+- 深度图伪彩色：**近红远蓝**
+- 飞点剔除、体素下采样、统计/半径离群点清理
+
+## 目录
+
+```text
+rebot-stereo/
+├── depth/                  # 左目立体 + 单目融合 + 点云 + 网页测量
+│   ├── camera_config.py    # 标定参数 / 分辨率换算 / 校正映射
+│   ├── mono_fusion.py      # 主程序：SGBM + DA2 + refined + 网页
+│   ├── web_measure.py      # 交互测量服务（点击/两点/YOLO/冻结）
+│   ├── web_ui.html         # 测量页面
+│   ├── pointcloud_3d.py    # 点云 + PLY 导出
+│   ├── depth_4views.py     # 四视图
+│   ├── cloud_utils.py      # 点云后处理
+│   ├── mjpeg_stream.py     # 简单 MJPEG 推流
+│   ├── stereo_fusion.py    # 半视差融合 / 公共视场
+│   ├── fused_views.py      # 实验：融合中心视图
+│   ├── main.py             # 旧版多窗口
+│   └── models/             # 单目 ONNX（不提交，见下载）
+├── bm_distance/            # BM 测距最小示例
+├── calibration/            # 采集 + 标定 + 标定结果
+├── yolo/                   # YOLO11n-seg 实例分割 + XYZ
+├── samples/                # 离线测试用双目图
+├── docs/                   # 效果图
+└── scripts/                # 下载模型 / 启动网页
+```
+
+## 环境
+
+- Linux（Fedora/Ubuntu 均可），Python 3.10+
+- 双目相机：`/dev/video0`，左右拼接 `3840×1080`（单目 `1920×1080`）
+- 标定：`640×480`，方格 `22 mm`，基线 `59.9634 mm`
+- 有 `cv2.ximgproc` 时做左右一致性检查；没有时自动用
+  `minDisparity=-nd` 的第二个 SGBM 代替，结果等价
+
+### 安装
+
+```bash
+cd rebot-stereo
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# 可选：YOLO 分割
+pip install -r requirements-yolo.txt
+```
+
+> `ultralytics` 会带 torch。没有 GPU 时用 `--device cpu`。
+
+### 下载单目模型
+
+`depth/models/*.onnx` 不提交到 Git（约 95 MB）：
+
+```bash
+bash scripts/download_models.sh
+```
+
+或者手动：
+
+```bash
+mkdir -p depth/models
+curl -L --fail -o depth/models/depth_anything_v2_small.onnx \
+  https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx
+```
+
+## 快速开始
+
+### 网页交互测量（推荐）
+
+```bash
+bash scripts/run_web.sh
+# 或
+python3 depth/mono_fusion.py --live --web --port 8080
+```
+
+浏览器打开：
+
+```text
+http://<本机IP>:8080/
+```
+
+页面：
+
+- 上面：YOLO 分割图（RGB + 掩码）
+- 下面：深度图（红=近，蓝=远，黑=无有效视差）
+- 顶部切换：`全部 / 分割 / 深度`
+- 点击画面：第 1 次 = A，第 2 次 = B，自动算三维直线距离
+- 直尺校验：冻结画面 -> 点两个刻度 -> 输入实际 mm -> 看误差
+- 深度源：`refined`（连续）/ `stereo`（仅 SGBM 有效，米制最可信）
+- YOLO 实例列表：点实例把 A 放到分割中心
+
+### 性能预设
+
+| profile | 工作分辨率 | 单目输入 | 1px@1m 误差 | 实测帧率* |
+|---|---|---:|---:|---:|
+| `fast` | 640×360 | 308 | ≈44.4 mm | ~13 fps |
+| `balanced`（默认） | 800×450 | 378 | ≈35.5 mm | ~10 fps |
+| `quality` | 960×540 | 518 | ≈29.6 mm | ~4 fps |
+
+\* 桌面同时开 VS Code/飞书时测得；空载更高。
+
+```bash
+python3 depth/mono_fusion.py --live --web --profile fast
+python3 depth/mono_fusion.py --live --web --profile quality
+```
+
+### 单帧 / 离线
+
+```bash
+python3 depth/mono_fusion.py \
+  --image samples/stereo_capture_test.jpg --show
+```
+
+### 点云
+
+```bash
+python3 depth/pointcloud_3d.py
+```
+
+输出 `depth/output/cloud_*.ply`、`cloud_*.png`。
+
+### 四视图
+
+```bash
+python3 depth/depth_4views.py
+```
+
+### BM 测距
+
+```bash
+python3 bm_distance/main.py
+```
+
+### YOLO 分割 + XYZ
+
+```bash
+python3 yolo/main.py --device cpu --width 960
+```
+
+## 精度与限制
+
+深度误差由立体几何决定：
+
+```text
+δZ = Z² / (f·B) · δd
+```
+
+| 分辨率 | f·B (mm·px) | 1 px @ 1 m | 1 px @ 2 m |
+|---|---:|---:|---:|
+| 640×360 | 22 507 | 44.4 mm | 177.7 mm |
+| 800×450 | 28 139 | 35.5 mm | 142.2 mm |
+| 960×540 | 33 771 | 29.6 mm | 118.4 mm |
+
+- 直尺校验建议在 **0.3–1.0 m** 内做；
+- 1.5 m 以上，单击点的几像素偏差会被放大到几十毫米；
+- 测量/抓取优先用 `stereo` 源；显示“单目补洞”的点不要当精确值；
+- 单目补洞区域没有真实视差，只用于连续显示。
+
+## 标定
+
+```bash
+python3 calibration/capture_and_calibrate.py
+```
+
+- 棋盘格：`calibration/calibration_code/R-C.jpg`
+- 内角点：13×11，方格 22 mm
+- 按 `Q`/`ESC` 结束采集，自动标定
+- 结果写到 `calibration/stereo_capture_01/`
+
+标定参数同时用于：
+
+```text
+depth/camera_config.py
+bm_distance/camera_config.py
+calibration/camera_config.py
+```
+
+重新标定后把新参数同步到这三个文件。
+
+> 640×480 标定切到 1080p 时，内参按统一比例 3.0 缩放，纵向主点有
+> `v_640 ≈ v_1920/3 + 72.7` 的裁切偏移。细节见
+> `calibration/calibration_params.md`。
+
+## HTTP 接口
+
+```text
+GET /api/status                       状态、FPS、depth_range
+GET /api/measure?u=&v=&source=        单点深度/XYZ
+GET /api/distance?u1=&v1=&u2=&v2=     两点距离
+GET /api/seg                          YOLO 实例列表
+GET /api/freeze?on=1                  冻结/恢复
+GET /api/overlay?on=0                 掩码开关
+GET /stream                           RGB MJPEG
+GET /depth?source=refined             深度图 MJPEG
+GET /snapshot                         当前 RGB JPEG
+GET /depth_snapshot?source=stereo     当前深度 JPEG
+```
+
+## 常见问题
+
+**相机打不开**
+
+```bash
+fuser -v /dev/video0
+```
+
+关闭占用摄像头的程序（OBS、浏览器、另一个本程序）。
+
+**网页能开但没画面**：检查 `firewall-cmd` 是否放行端口：
+
+```bash
+sudo firewall-cmd --add-port=8080/tcp --permanent && sudo firewall-cmd --reload
+```
+
+**YOLO 未启用**：需要 `pip install ultralytics`，并确认
+`yolo/yolo11n-seg.pt` 存在；也可用 `--yolo` 指定其他分割权重。
+
+**帧率低**：用 `--profile fast`，或把 `--yolo-every` 调大（例如 10），
+或降低 `--width`。
+
+**深度图范围不对**：
+
+```bash
+python3 depth/mono_fusion.py --live --web --depth-min 200 --depth-max 5000
+```
+
+## 模型说明
+
+- `depth/models/depth_anything_v2_small.onnx`：Depth Anything V2 Small，
+  Apache-2.0，未提交，需下载。
+- `yolo/yolo11n-seg.pt`：Ultralytics YOLO11n-seg，AGPL-3.0；
+  如用于闭源分发请替换为自己的模型。
+
+## License
+
+代码用于 Seeed reBot 双目调试；YOLO 权重遵循其原始许可证。

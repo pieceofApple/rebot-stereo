@@ -1,0 +1,13 @@
+pairs=24
+RMS_L=0.220 px
+RMS_R=0.229 px
+RMS_stereo=0.230 px
+baseline=2.7256 squares
+mean_rect_dy=0.103 px
+max_rect_dy=0.148 px
+median_disparity=55.38 px
+depth_at_median=18.653 squares
+T=[[-2.725465511391],  [ 0.007950560363],  [ 0.026798242953]]
+
+SQUARE_MM=22.0
+baseline_mm=59.9634

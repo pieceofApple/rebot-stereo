@@ -1,0 +1,508 @@
+# -*- coding: utf-8 -*-
+"""左目立体 + 单目深度先验融合（实验）。
+
+四个东西分别是什么
+------------------
+1. SGBM stereo：左目视差，米制锚点，纹理好时精度高，但弱纹理/遮挡会空洞。
+2. mono prior：Depth Anything V2 / MiDaS 的相对逆深度，经 a*m+b 对齐到视差域。
+   连续、轮廓清晰，但绝对尺度靠全局拟合，局部可能偏。
+3. fused：d_stereo 有效处用双目，空洞处用 mono。简单直接，但边界可能有接缝。
+4. refined：以 mono 为骨架，用双目残差的平滑场做局部校正：
+       d_refined = d_mono + smooth(d_stereo - d_mono)
+   既保留 mono 的连续/清晰，又把双目的局部米制偏差拉回来。
+
+用法
+----
+单帧：
+  python mono_fusion.py --image output/stereo_capture.jpg --show
+
+实时预览（三选一 / 可叠加）：
+  python mono_fusion.py --live --show             # 本地 OpenCV 窗口
+  python mono_fusion.py --live --stream --port 8080  # 网页 MJPEG 流
+  python mono_fusion.py --live --web  --port 8080  # 交互测量页（点击/两点/YOLO）
+  python mono_fusion.py --live --record output/mono_fusion.mp4
+
+性能预设（算力 / 连续性 / 精度平衡）：
+  --profile fast      640x360，约 13 fps，适合交互预览
+  --profile balanced  800x450，约 9 fps，默认，精度和帧率折中
+  --profile quality   960x540，约 4 fps，连续性最好
+  --mono-size N       单目输入长边（378 能保住杯子把手，308 更省）
+  --mono-every N      每 N 帧跑一次单目，其余帧复用先验
+  --threads N         OpenCV 线程数
+
+模型（放到 models/ 下）：
+  curl -L -o models/depth_anything_v2_small.onnx \
+    https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx
+"""
+import argparse
+import os
+import time
+
+import cv2
+import numpy as np
+
+import camera_config as cc
+import cloud_utils as cu
+from mjpeg_stream import MjpegStream
+from pointcloud_3d import save_ply
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(BASE, "output")
+os.makedirs(OUT, exist_ok=True)
+
+PANEL_W, PANEL_H = 384, 288
+DISP_MAX = 180.0
+
+
+class MonoDepth:
+    """Depth Anything V2 / MiDaS ONNX 推理，返回相对逆深度（越大越近）。"""
+
+    def __init__(self, model_path, side=518):
+        if not os.path.exists(model_path):
+            raise SystemExit(
+                "mono model not found: %s\n"
+                "download Depth Anything V2 Small:\n"
+                "  curl -L -o %s "
+                "https://huggingface.co/onnx-community/depth-anything-v2-small/"
+                "resolve/main/onnx/model.onnx" % (model_path, model_path))
+        self.net = cv2.dnn.readNetFromONNX(model_path)
+        self.model_path = model_path
+        self.is_midas = "midas" in os.path.basename(model_path).lower()
+        self.side = int(side) if side else 518
+
+    def infer(self, bgr):
+        h, w = bgr.shape[:2]
+        if self.is_midas:
+            size = (256, 256)
+        else:
+            s = float(self.side) / max(h, w)
+            size = (max(14, int(round(w * s / 14.0)) * 14),
+                    max(14, int(round(h * s / 14.0)) * 14))
+        img = cv2.resize(bgr, size, interpolation=cv2.INTER_CUBIC)
+        img = img.astype(np.float32) / 255.0
+        if not self.is_midas:
+            img = img[:, :, ::-1]  # DA2 要 RGB
+        mean = np.array([0.485, 0.456, 0.406], np.float32)
+        std = np.array([0.229, 0.224, 0.225], np.float32)
+        blob = ((img - mean) / std).transpose(2, 0, 1)[None].copy()
+        self.net.setInput(blob)
+        out = self.net.forward()[0]
+        return cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def robust_affine(mono, disp, valid, max_samples=20000):
+    """稳健拟合 disp ≈ a*mono + b。
+
+    先用步长抽样把点数压到 max_samples 量级，再做 3 轮 MAD 剔除；
+    比在全图上做 fancy-index 快一个数量级（~2 ms）。
+    """
+    step = max(1, int(np.sqrt(valid.size / float(max_samples))))
+    m = mono[::step, ::step]
+    d = disp[::step, ::step]
+    v = valid[::step, ::step]
+    x = m[v].reshape(-1)
+    y = d[v].reshape(-1)
+    if x.size < 100:
+        return 1.0, 0.0
+    a, b = np.polyfit(x, y, 1)
+    for _ in range(3):
+        r = y - (a * x + b)
+        med = float(np.median(r))
+        mad = float(np.median(np.abs(r - med))) + 1e-6
+        keep = np.abs(r - med) < 3.0 * 1.4826 * mad
+        if keep.sum() < 50:
+            break
+        a, b = np.polyfit(x[keep], y[keep], 1)
+    if not np.isfinite(a) or not np.isfinite(b) or a <= 0:
+        a = float(np.median(y) / max(np.median(x), 1e-6))
+        b = 0.0
+    return float(a), float(b)
+
+
+def build_disparity(lr, rr, nd):
+    """左目 SGBM + LR 一致性 + speckle/median。
+
+    没有 cv2.ximgproc 时，用 minDisparity=-nd 的第二个 SGBM 代替
+    createRightMatcher，LR 检查结果等价，便于在系统 Python（带 ultralytics）
+    下直接跑。
+    """
+    gl = cv2.cvtColor(lr, cv2.COLOR_BGR2GRAY)
+    gr = cv2.cvtColor(rr, cv2.COLOR_BGR2GRAY)
+    bs = 7
+    params = dict(
+        minDisparity=0, numDisparities=nd, blockSize=bs,
+        P1=8 * 3 * bs * bs, P2=64 * 3 * bs * bs,
+        disp12MaxDiff=1, preFilterCap=63, uniquenessRatio=8,
+        speckleWindowSize=200, speckleRange=2,
+        mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    matcher = cv2.StereoSGBM_create(**params)
+    dl = matcher.compute(gl, gr)
+
+    dr = None
+    if hasattr(cv2, "ximgproc"):
+        try:
+            rm = cv2.ximgproc.createRightMatcher(matcher)
+            dr = rm.compute(gr, gl).astype(np.float32) / 16.0
+        except Exception:  # noqa: BLE001
+            dr = None
+    if dr is None:
+        right_params = dict(params)
+        right_params["minDisparity"] = -int(nd)
+        rm = cv2.StereoSGBM_create(**right_params)
+        dr = rm.compute(gr, gl).astype(np.float32) / 16.0
+
+    valid = dl > 0
+    h, w = gl.shape
+    d = dl.astype(np.float32) / 16.0
+    xs = np.tile(np.arange(w, dtype=np.float32), (h, 1)) - d
+    ys = np.tile(np.arange(h, dtype=np.float32)[:, None], (1, w))
+    wr = cv2.remap(dr, xs, ys, cv2.INTER_NEAREST,
+                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    valid = (dl > 0) & (wr < 0) & (np.abs(d + wr) < 2.0)
+
+    f = dl.copy()
+    f[~valid] = 0
+    cv2.filterSpeckles(f, 0, 100, 2)
+    f = cv2.medianBlur(f, 5)
+    f[~valid] = 0
+    return f.astype(np.float32) / 16.0
+
+
+def refine_mono(d_mono, d_stereo, valid, nd, sigma=12.0):
+    """mono 骨架 + 双目残差平滑场。
+
+    残差只在双目有效像素上统计。用归一化卷积（boxFilter）一次性把空洞
+    补成邻近均值，再高斯平滑；比 cv2.inpaint 快几十倍，效果等价甚至更稳。
+    """
+    res = np.where(valid, d_stereo - d_mono, 0.0).astype(np.float32)
+    res = np.clip(res, -16.0, 16.0)
+    v = valid.astype(np.float32)
+    k = int(max(3, round(sigma * 2) * 2 + 1))
+    num = cv2.boxFilter(res * v, -1, (k, k), normalize=False)
+    den = cv2.boxFilter(v, -1, (k, k), normalize=False)
+    corr = np.where(den > 1e-3, num / np.maximum(den, 1e-6), 0.0)
+    corr = cv2.GaussianBlur(corr.astype(np.float32), (0, 0),
+                           sigmaX=float(sigma))
+    return np.clip(d_mono + corr, 0, nd - 1)
+
+
+def color_disparity(disp, vmax=DISP_MAX):
+    v = np.clip(disp / vmax * 255.0, 0, 255).astype(np.uint8)
+    v[disp <= 0] = 0
+    return cv2.applyColorMap(v, cv2.COLORMAP_JET)
+
+
+def split_frame(frame):
+    if frame.shape[1] % 2:
+        raise SystemExit("expect side-by-side stereo frame")
+    eye_w = frame.shape[1] // 2
+    return frame[:, :eye_w], frame[:, eye_w:]
+
+
+def load_frame(path):
+    frame = cv2.imread(path)
+    if frame is None:
+        raise SystemExit("cannot read %s" % path)
+    return split_frame(frame)
+
+
+def capture_frame(cap, frames=1):
+    frame = None
+    for _ in range(max(1, int(frames))):
+        ok, fr = cap.read()
+        if ok and fr is not None:
+            frame = fr
+    if frame is None:
+        raise SystemExit("camera opened but no frame was read")
+    return frame
+
+
+def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
+                 m_prior=None):
+    left = cv2.resize(left0, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    right = cv2.resize(right0, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    if rect is None:
+        rect = cc.build_rectification(work_w, work_h)
+    lr = cv2.remap(left, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
+    rr = cv2.remap(right, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
+    nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], 180.0)))
+    d_stereo = build_disparity(lr, rr, nd)
+
+    if m_prior is None:
+        t0 = time.time()
+        m = mono.infer(lr)
+        t_mono = time.time() - t0
+    else:
+        m = m_prior
+        t_mono = 0.0
+    valid = d_stereo > 0
+    a, b = robust_affine(m, d_stereo, valid)
+    d_mono = np.clip(a * m + b, 0, nd - 1)
+    d_fused = np.where(valid, d_stereo, d_mono)
+    d_refined = refine_mono(d_mono, d_stereo, valid, nd, sigma=sigma)
+
+    return dict(left=lr, right=rr, rect=rect, nd=nd,
+                d_stereo=d_stereo, d_mono=d_mono,
+                d_fused=d_fused, d_refined=d_refined,
+                valid=valid, a=a, b=b, t_mono=t_mono, m=m)
+
+
+def fit_panel(img, w=PANEL_W, h=PANEL_H):
+    ih, iw = img.shape[:2]
+    s = min(w / float(iw), h / float(ih))
+    nw, nh = max(1, int(round(iw * s))), max(1, int(round(ih * s)))
+    out = np.zeros((h, w, 3), np.uint8)
+    x0, y0 = (w - nw) // 2, (h - nh) // 2
+    out[y0:y0 + nh, x0:x0 + nw] = cv2.resize(img, (nw, nh),
+                                             interpolation=cv2.INTER_AREA)
+    return out
+
+
+def label(img, text):
+    out = img.copy()
+    cv2.rectangle(out, (0, 0), (min(PANEL_W, len(text) * 10 + 12), 24), (0, 0, 0), -1)
+    cv2.putText(out, text, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48,
+                (0, 255, 0), 1, cv2.LINE_AA)
+    return out
+
+
+def make_canvas(res, fps=0.0):
+    panels = [
+        (res["left"], "left"),
+        (color_disparity(res["d_stereo"]), "SGBM stereo"),
+        (color_disparity(res["d_mono"]), "mono prior"),
+        (color_disparity(res["d_fused"]), "fused"),
+        (color_disparity(res["d_refined"]), "refined (mono + stereo corr.)"),
+    ]
+    canvas = np.hstack([label(fit_panel(img), text) for img, text in panels])
+    info = ("%dx%d | stereo valid %.0f%% | mono %.0f ms | %.1f fps | "
+            "a=%.3f b=%.2f | q quit"
+            % (res["left"].shape[1], res["left"].shape[0],
+               res["valid"].mean() * 100, res["t_mono"] * 1000,
+               fps, res["a"], res["b"]))
+    cv2.rectangle(canvas, (0, canvas.shape[0] - 24),
+                  (canvas.shape[1], canvas.shape[0]), (0, 0, 0), -1)
+    cv2.putText(canvas, info, (8, canvas.shape[0] - 7),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def cloud_from_disp(disp, color, q, z_min=200.0, z_max=6000.0, voxel=2.0):
+    pts = cv2.reprojectImageTo3D(disp, q, handleMissingValues=True)
+    pts = np.nan_to_num(pts, nan=0.0, posinf=0.0, neginf=0.0)
+    z = pts[..., 2]
+    keep = (disp > 0) & (z > z_min) & (z < z_max)
+    p = pts[keep]
+    c = color[keep].reshape(-1, 3)
+    return cu.voxel_downsample(p, c, voxel)
+
+
+def save_result(res, canvas, stamp=None):
+    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
+    shot = os.path.join(OUT, "mono_fusion_%s.jpg" % stamp)
+    cv2.imwrite(shot, canvas)
+    paths = [shot]
+    for name, disp in (("stereo", res["d_stereo"]),
+                       ("fused", res["d_fused"]),
+                       ("refined", res["d_refined"])):
+        pts, cols = cloud_from_disp(disp, res["left"], res["rect"]["Q"])
+        ply = os.path.join(OUT, "cloud_%s_%s.ply" % (name, stamp))
+        save_ply(ply, pts, cols)
+        paths.append(ply)
+        print("saved %-8s %d pts  %s" % (name, len(pts), ply))
+    print("saved", shot)
+    return paths
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--image", default="", help="左右拼接的双目图")
+    ap.add_argument("--camera", action="store_true", help="抓一帧")
+    ap.add_argument("--live", action="store_true", help="实时处理")
+    ap.add_argument("--stream", action="store_true",
+                    help="开启 MJPEG 网页实时流（浏览器访问 http://<ip>:<port>/）")
+    ap.add_argument("--web", action="store_true",
+                    help="交互测量网页：点击测深度、两点测距、YOLO 分割")
+    ap.add_argument("--yolo", default=os.path.join(
+        BASE, "..", "yolo", "yolo11n-seg.pt"),
+        help="YOLO 分割权重（.pt）；不存在或 ultralytics 缺失时自动禁用")
+    ap.add_argument("--yolo-every", type=int, default=6,
+                    help="每 N 帧跑一次 YOLO（越大越省算力）")
+    ap.add_argument("--conf", type=float, default=0.35, help="YOLO 置信度阈值")
+    ap.add_argument("--imgsz", type=int, default=640, help="YOLO 输入尺寸")
+    ap.add_argument("--device", default="cpu", help="YOLO 设备：cpu 或 0")
+    ap.add_argument("--no-masks", action="store_true", help="网页默认不画分割掩码")
+    ap.add_argument("--depth-min", type=float, default=200.0,
+                    help="深度图伪彩色下限 mm")
+    ap.add_argument("--depth-max", type=float, default=3000.0,
+                    help="深度图伪彩色上限 mm")
+    ap.add_argument("--port", type=int, default=8080, help="网页/MJPEG 端口")
+    ap.add_argument("--quality", type=int, default=80, help="MJPEG 画质 1-100")
+    ap.add_argument("--record", default="", help="可选：同时录制 mp4")
+    ap.add_argument("--frames", type=int, default=30, help="抓帧前丢弃的帧数")
+    ap.add_argument("--save-raw", default="", help="保存抓到的原始双目帧")
+    ap.add_argument("--show", action="store_true", help="打开本地 OpenCV 窗口")
+    ap.add_argument("--profile", choices=("fast", "balanced", "quality"),
+                    default="balanced",
+                    help="实时预设：fast=640/高帧率，balanced=960/均衡，"
+                         "quality=960/最强连续性")
+    ap.add_argument("--width", type=int, default=0, help="覆盖 profile 的工作宽度")
+    ap.add_argument("--mono-size", type=int, default=0,
+                    help="单目模型输入长边（14 的倍数），越大越清晰越慢")
+    ap.add_argument("--mono-every", type=int, default=0,
+                    help="每 N 帧跑一次单目；其余帧复用上一帧先验")
+    ap.add_argument("--threads", type=int, default=0, help="OpenCV 线程数")
+    ap.add_argument("--sigma", type=float,
+                    default=float(os.environ.get("MONO_REFINE_SIGMA", "12.0")),
+                    help="refined 双目残差平滑尺度（越大越平滑，只保留低频米制校正）")
+    ap.add_argument("--model", default=os.environ.get(
+        "MONO_MODEL", os.path.join(BASE, "models", "depth_anything_v2_small.onnx")))
+    args = ap.parse_args()
+
+    # profile 预设：width / 单目输入长边 / 单目跳帧 / OpenCV 线程
+    # 实测（桌面有 VS Code/飞书等负载时）：
+    #   fast     ~13 fps，1px@1m ≈ 44 mm
+    #   balanced ~9  fps，1px@1m ≈ 36 mm
+    #   quality  ~4  fps，1px@1m ≈ 30 mm
+    presets = {
+        "fast":     dict(width=640, mono_size=308, mono_every=2, threads=8),
+        "balanced": dict(width=800, mono_size=378, mono_every=2, threads=12),
+        "quality":  dict(width=960, mono_size=518, mono_every=1, threads=16),
+    }
+    preset = presets[args.profile]
+    mono_explicit = args.mono_size > 0
+    if args.width <= 0:
+        args.width = preset["width"]
+    if args.mono_size <= 0:
+        args.mono_size = preset["mono_size"]
+    # 单帧/抓拍不赶时间，单目默认用最高精度
+    if not (args.live or args.stream or args.web) and not mono_explicit:
+        args.mono_size = 518
+    if args.mono_every <= 0:
+        args.mono_every = preset["mono_every"]
+    if args.threads <= 0:
+        args.threads = preset["threads"]
+    cv2.setNumThreads(args.threads)
+    print("profile=%s  width=%d  mono_size=%d  mono_every=%d  threads=%d"
+          % (args.profile, args.width, args.mono_size,
+             args.mono_every, args.threads), flush=True)
+
+    mono = MonoDepth(args.model, side=args.mono_size)
+
+    if args.live or args.stream or args.web:
+        cap = cc.open_capture()
+        work_w = args.width
+        work_h = int(round(work_w * 1080 / 1920.0))
+        rect = cc.build_rectification(work_w, work_h)
+        writer = None
+        fps_t, fps_n, fps = time.time(), 0, 0.0
+        do_show = args.show or not (args.stream or args.web or args.record)
+        stream = None
+        server = None
+        m_cache = None
+        frame_idx = 0
+        if args.web:
+            from web_measure import MeasureServer
+            server = MeasureServer(
+                port=args.port, yolo_path=args.yolo, conf=args.conf,
+                imgsz=args.imgsz, device=args.device,
+                yolo_every=args.yolo_every, overlay=not args.no_masks,
+                depth_min=args.depth_min, depth_max=args.depth_max)
+            server.start()
+            print("web UI: http://<本机IP>:%d/  (Ctrl+C 退出)" % args.port,
+                  flush=True)
+        elif args.stream:
+            stream = MjpegStream(args.port, args.quality)
+            port = stream.start()
+            print("MJPEG stream: http://<本机IP>:%d/  (Ctrl+C 退出)" % port,
+                  flush=True)
+        if do_show:
+            cv2.namedWindow("mono fusion", cv2.WINDOW_NORMAL)
+            cv2.resizeWindow("mono fusion", PANEL_W * 5, PANEL_H)
+        print("live: %dx%d, model=%s" % (work_w, work_h, args.model), flush=True)
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                if server is not None and server.frozen:
+                    continue
+                left0, right0 = split_frame(frame)
+                reuse = (m_cache is not None and
+                         frame_idx % max(1, args.mono_every) != 0)
+                res = process_pair(left0, right0, mono, work_w, work_h, rect,
+                                   sigma=args.sigma,
+                                   m_prior=m_cache if reuse else None)
+                m_cache = res["m"]
+                frame_idx += 1
+                fps_n += 1
+                if time.time() - fps_t >= 1.0:
+                    fps = fps_n / (time.time() - fps_t)
+                    fps_t, fps_n = time.time(), 0
+                    print("fps %.1f | stereo valid %.0f%% | mono %s"
+                          % (fps, res["valid"].mean() * 100,
+                             "reuse" if reuse else "%.0f ms" % (res["t_mono"] * 1000)),
+                          flush=True)
+                if server is not None:
+                    server.update(res["left"], res, fps)
+                canvas = make_canvas(res, fps)
+                if writer is None and args.record:
+                    h, w = canvas.shape[:2]
+                    writer = cv2.VideoWriter(
+                        args.record, cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
+                if writer is not None:
+                    writer.write(canvas)
+                if stream is not None:
+                    stream.publish(canvas)
+                if do_show:
+                    cv2.imshow("mono fusion", canvas)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (27, ord("q")):
+                        break
+                    if key == ord("s"):
+                        save_result(res, canvas)
+        except KeyboardInterrupt:
+            print("\nstopped", flush=True)
+        finally:
+            cap.release()
+            if writer is not None:
+                writer.release()
+            if stream is not None:
+                stream.stop()
+            if server is not None:
+                server.stop()
+            if do_show:
+                cv2.destroyAllWindows()
+        return
+
+    if args.camera:
+        cap = cc.open_capture()
+        try:
+            raw = capture_frame(cap, args.frames)
+        finally:
+            cap.release()
+        if args.save_raw:
+            cv2.imwrite(args.save_raw, raw)
+            print("saved raw", args.save_raw)
+        left0, right0 = split_frame(raw)
+    elif args.image:
+        left0, right0 = load_frame(args.image)
+    else:
+        raise SystemExit("use --image <file>, --camera or --live")
+
+    eye_w, eye_h = left0.shape[1], left0.shape[0]
+    work_w = args.width or int(os.environ.get("DEPTH_W", min(eye_w, 960)))
+    work_h = int(round(work_w * eye_h / float(eye_w)))
+    res = process_pair(left0, right0, mono, work_w, work_h, sigma=args.sigma)
+    canvas = make_canvas(res)
+    if args.show:
+        cv2.namedWindow("mono fusion", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("mono fusion", PANEL_W * 5, PANEL_H)
+        cv2.imshow("mono fusion", canvas)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+    save_result(res, canvas)
+
+
+if __name__ == "__main__":
+    main()

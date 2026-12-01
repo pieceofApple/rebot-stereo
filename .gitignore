@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+output/
+*.ply
+*.mp4
+*.onnx
+depth/models/*.onnx
+calibration/stereo_capture_*/
+.DS_Store

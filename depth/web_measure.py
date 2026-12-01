@@ -1,0 +1,538 @@
+# -*- coding: utf-8 -*-
+"""交互式双目测量网页：点击测深度 / 两点测直线距离 / YOLO 分割。
+
+由 mono_fusion.py --web 启动：
+
+    python3 mono_fusion.py --live --web --port 8080
+
+浏览器打开 http://<本机IP>:8080/ ：
+
+  - 点一下画面：测该像素的视差 / 深度 / 左目 XYZ
+  - 点两下：测两点三维直线距离（可用直尺读数校验）
+  - 右侧 YOLO 实例列表：点一下把 A 放到分割中心
+  - 冻结画面、切换 stereo / refined、显示/隐藏掩码
+
+接口：
+  /                 页面
+  /stream           RGB MJPEG（已叠加掩码）
+  /snapshot         当前 RGB JPEG
+  /depth            深度图 MJPEG（?source=refined|stereo）
+  /depth_snapshot   当前深度图 JPEG
+  /api/status       状态
+  /api/measure      ?u=&v=&source=stereo|refined
+  /api/distance     ?u1=&v1=&u2=&v2=&source=
+  /api/seg          实例列表（含中心点深度）
+  /api/freeze       ?on=1|0
+  /api/overlay      ?on=1|0
+"""
+import json
+import os
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+COLORS = [
+    ((80, 220, 120), "#50dc78"),
+    ((255, 180, 60), "#ffb43c"),
+    ((200, 90, 240), "#c85af0"),
+    ((70, 210, 250), "#46d2fa"),
+    ((120, 120, 255), "#7878ff"),
+    ((250, 120, 180), "#fa78b4"),
+]
+
+
+def _load_html():
+    path = os.path.join(BASE, "web_ui.html")
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            return fp.read()
+    except OSError:
+        return "<h1>web_ui.html 不存在</h1>"
+
+
+class YoloSeg:
+    """Ultralytics 实例分割封装；不可用时静默降级。"""
+
+    def __init__(self, path, conf=0.35, imgsz=640, device="cpu", every=4):
+        self.ok = False
+        self.conf = float(conf)
+        self.imgsz = int(imgsz)
+        self.device = device
+        self.every = max(1, int(every))
+        # ultralytics 导入时会把 cv2 线程数改成 1，这里记下来并恢复，
+        # 否则 SGBM / DA2 会慢 4 倍。
+        self._cv_threads = max(1, cv2.getNumThreads())
+        if not path or not os.path.exists(path):
+            print("[web] YOLO 权重不存在: %s" % path, flush=True)
+            return
+        try:
+            import torch
+            torch.set_num_threads(min(4, os.cpu_count() or 4))
+            from ultralytics import YOLO
+            self.model = YOLO(path)
+            if getattr(self.model, "task", None) != "segment":
+                raise RuntimeError("not segmentation weights")
+            self.ok = True
+            print("[web] YOLO ready: %s (%s)" % (path, self.device), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("[web] YOLO 未启用: %s" % exc, flush=True)
+        finally:
+            cv2.setNumThreads(self._cv_threads)
+
+    def infer(self, bgr):
+        if not self.ok:
+            return []
+        try:
+            res = self.model.predict(
+                bgr, imgsz=self.imgsz, conf=self.conf, retina_masks=True,
+                device=self.device, verbose=False)[0]
+            if res.masks is None:
+                return []
+            names = res.names
+            masks = res.masks.data.cpu().numpy()
+            polys = res.masks.xy
+            out = []
+            h, w = bgr.shape[:2]
+            for i, box in enumerate(res.boxes):
+                mask = masks[i] > 0.5
+                if mask.shape != (h, w):
+                    mask = cv2.resize(mask.astype(np.uint8), (w, h),
+                                      interpolation=cv2.INTER_NEAREST) > 0
+                poly = None
+                if i < len(polys) and len(polys[i]) >= 3:
+                    poly = np.asarray(polys[i], np.float32)
+                out.append({
+                    "name": str(names[int(box.cls)]),
+                    "conf": float(box.conf),
+                    "bbox": [float(v) for v in box.xyxy[0].tolist()],
+                    "mask": mask,
+                    "poly": poly,
+                })
+            return out
+        finally:
+            cv2.setNumThreads(self._cv_threads)
+
+
+class MeasureServer:
+    def __init__(self, port=8080, yolo_path="", conf=0.35, imgsz=640,
+                 device="cpu", yolo_every=4, overlay=True,
+                 depth_min=200.0, depth_max=3000.0):
+        self.port = int(port)
+        self.html = _load_html()
+        self.yolo = YoloSeg(yolo_path, conf, imgsz, device, yolo_every)
+        self._overlay = bool(overlay)
+        self._depth_min = float(depth_min)
+        self._depth_max = max(float(depth_max), self._depth_min + 1.0)
+        self._frozen = False
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._jpeg = None
+        self._seq = 0
+        self._depth_jpeg = {"refined": None, "stereo": None}
+        self._depth_seq = {"refined": 0, "stereo": 0}
+        self._fps = 0.0
+        self._left = None
+        self._d_stereo = None
+        self._d_refined = None
+        self._valid = None
+        self._Q = None
+        self._seg = []
+        self._frame_idx = 0
+        self._httpd = None
+        self._thread = None
+
+    # ---------- 状态 ----------
+    @property
+    def frozen(self):
+        return self._frozen
+
+    def set_frozen(self, on):
+        with self._cond:
+            self._frozen = bool(on)
+            self._cond.notify_all()
+
+    def set_overlay(self, on):
+        with self._cond:
+            self._overlay = bool(on)
+
+    # ---------- 主循环调用 ----------
+    def update(self, left, res, fps=0.0):
+        if self._frozen:
+            return
+        self._frame_idx += 1
+        ds = res["d_stereo"]
+        dr = res["d_refined"]
+        valid = res["valid"]
+        q = res["rect"]["Q"]
+
+        seg = self._seg
+        if self.yolo.ok and self._frame_idx % self.yolo.every == 0:
+            try:
+                seg = self.yolo.infer(left)
+                for i, inst in enumerate(seg):
+                    inst.update(self._instance_depth(inst, ds, dr, valid, q))
+                    inst["color_bgr"], inst["color"] = COLORS[i % len(COLORS)]
+            except Exception as exc:  # noqa: BLE001
+                print("[web] YOLO infer failed: %s" % exc, flush=True)
+                seg = self._seg
+
+        img = self._annotate(left, seg)
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        depth_jpg = {
+            "refined": self._encode_depth(dr, q),
+            "stereo": self._encode_depth(ds, q),
+        }
+        with self._cond:
+            self._left = left
+            self._d_stereo = ds
+            self._d_refined = dr
+            self._valid = valid
+            self._Q = q
+            self._seg = seg
+            self._fps = float(fps)
+            if ok:
+                self._jpeg = jpg.tobytes()
+                self._seq += 1
+            for key, buf in depth_jpg.items():
+                if buf is not None:
+                    self._depth_jpeg[key] = buf
+                    self._depth_seq[key] += 1
+            self._cond.notify_all()
+
+    def _encode_depth(self, disp, q):
+        """视差 -> 深度(mm) -> JET 伪彩色 JPEG。"""
+        if disp is None:
+            return None
+        # Z = (Q22*d + Q23) / (Q32*d + Q33)，对 stereoRectify 的 Q 与符号无关
+        q22, q23 = float(q[2, 2]), float(q[2, 3])
+        q32, q33 = float(q[3, 2]), float(q[3, 3])
+        if abs(q23) < 1e-12 or abs(q32) < 1e-12:
+            return None
+        d = np.maximum(disp.astype(np.float32), 1e-6)
+        den = q32 * d + q33
+        den = np.where(np.abs(den) < 1e-9, 1e-9, den)
+        z = (q22 * d + q23) / den
+        span = self._depth_max - self._depth_min
+        # 近红远蓝：z 越小 -> v 越大 -> JET 越红；z 越大 -> v 越小 -> 越蓝
+        v = np.clip((self._depth_max - z) / span * 255.0, 0, 255).astype(np.uint8)
+        col = cv2.applyColorMap(v, cv2.COLORMAP_JET)
+        col[disp <= 0] = (0, 0, 0)
+        ok, buf = cv2.imencode(".jpg", col, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return buf.tobytes() if ok else None
+
+    # ---------- 三维换算 ----------
+    @staticmethod
+    def _project(u, v, d, q):
+        out = q @ np.array([u, v, d, 1.0], np.float64)
+        if abs(out[3]) < 1e-9:
+            return None
+        return out[:3] / out[3]
+
+    @classmethod
+    def _measure_arrays(cls, u, v, source, ds, dr, valid, q):
+        h, w = ds.shape
+        ui, vi = int(round(u)), int(round(v))
+        if not (0 <= ui < w and 0 <= vi < h):
+            return {"ok": False, "u": ui, "v": vi, "source": "none"}
+        r = 3
+        y0, y1 = max(0, vi - r), min(h, vi + r + 1)
+        x0, x1 = max(0, ui - r), min(w, ui + r + 1)
+        pv = valid[y0:y1, x0:x1]
+        pd = ds[y0:y1, x0:x1]
+        count = int(pv.sum())
+        stereo_d = float(np.median(pd[pv])) if count >= 5 else 0.0
+        px_stereo = float(ds[vi, ui]) if ds[vi, ui] > 0 else stereo_d
+        px_ref = float(dr[vi, ui]) if dr[vi, ui] > 0 else 0.0
+        if source == "stereo":
+            d, src = px_stereo, ("stereo" if px_stereo > 0 else "none")
+        else:
+            if px_ref > 0:
+                d, src = px_ref, "refined"
+            elif px_stereo > 0:
+                d, src = px_stereo, "stereo"
+            else:
+                d, src = 0.0, "none"
+        out = {"ok": False, "u": ui, "v": vi, "source": src,
+               "disparity": float(d), "stereo_valid": count >= 5,
+               "valid_count": count}
+        if d <= 0:
+            return out
+        xyz = cls._project(ui, vi, d, q)
+        if xyz is None:
+            return out
+        out.update(ok=True, x_mm=float(xyz[0]), y_mm=float(xyz[1]),
+                   depth_mm=float(xyz[2]))
+        return out
+
+    def measure(self, u, v, source="refined"):
+        with self._lock:
+            if self._left is None:
+                return {"ok": False, "error": "no frame yet"}
+            ds, dr = self._d_stereo, self._d_refined
+            valid, q = self._valid, self._Q
+        return self._measure_arrays(u, v, source, ds, dr, valid, q)
+
+    def distance(self, u1, v1, u2, v2, source="refined"):
+        a = self.measure(u1, v1, source)
+        b = self.measure(u2, v2, source)
+        if not (a.get("ok") and b.get("ok")):
+            return {"ok": False, "a": a, "b": b}
+        pa = np.array([a["x_mm"], a["y_mm"], a["depth_mm"]], np.float64)
+        pb = np.array([b["x_mm"], b["y_mm"], b["depth_mm"]], np.float64)
+        dv = pb - pa
+        return {
+            "ok": True, "a": a, "b": b,
+            "dist_mm": float(np.linalg.norm(dv)),
+            "dist_xy_mm": float(np.hypot(dv[0], dv[1])),
+            "dx_mm": float(dv[0]), "dy_mm": float(dv[1]), "dz_mm": float(dv[2]),
+            "dist_px": float(np.hypot(u2 - u1, v2 - v1)),
+        }
+
+    def _instance_depth(self, inst, ds, dr, valid, q, source="refined"):
+        mask = inst["mask"]
+        ys, xs = np.nonzero(mask)
+        if xs.size == 0:
+            return {"ok": False, "centroid": [0, 0]}
+        cx, cy = int(round(xs.mean())), int(round(ys.mean()))
+        use = mask if source != "stereo" else (mask & (ds > 0))
+        dmap = dr if source != "stereo" else ds
+        ys, xs = np.nonzero(use)
+        d = dmap[ys, xs].astype(np.float64)
+        keep = d > 0
+        if int(keep.sum()) < 12:
+            out = self._measure_arrays(cx, cy, source, ds, dr, valid, q)
+            out["centroid"] = [cx, cy]
+            return out
+        xs, ys, d = xs[keep], ys[keep], d[keep]
+        vec = np.stack([xs, ys, d, np.ones_like(d)], 1)
+        out = vec @ q.T
+        wt = out[:, 3]
+        good = np.abs(wt) > 1e-9
+        xyz = out[good, :3] / wt[good][:, None]
+        if xyz.shape[0] < 12:
+            out = self._measure_arrays(cx, cy, source, ds, dr, valid, q)
+            out["centroid"] = [cx, cy]
+            return out
+        med = np.median(xyz, axis=0)
+        return {"ok": True, "centroid": [cx, cy],
+                "x_mm": float(med[0]), "y_mm": float(med[1]),
+                "depth_mm": float(med[2]), "source": "refined",
+                "disparity": float(np.median(d))}
+
+    # ---------- 绘制 / 编码 ----------
+    def _annotate(self, left, seg):
+        img = left.copy()
+        if self._overlay and seg:
+            ov = img.copy()
+            drawn = []
+            for inst in seg:
+                poly = inst.get("poly")
+                if poly is None or len(poly) < 3:
+                    continue
+                pts = np.asarray(poly, np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(ov, [pts], inst["color_bgr"])
+                drawn.append((pts, inst["color_bgr"]))
+            if drawn:
+                img = cv2.addWeighted(ov, 0.22, img, 0.78, 0)
+            for pts, color in drawn:
+                cv2.polylines(img, [pts], True, color, 2, cv2.LINE_AA)
+            for inst in seg:
+                cx, cy = inst.get("centroid", [0, 0])
+                color = inst["color_bgr"]
+                cv2.drawMarker(img, (int(cx), int(cy)), color,
+                               cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+                label = inst["name"]
+                if inst.get("ok"):
+                    label += " Z=%.0fmm" % inst["depth_mm"]
+                (tw, th), bl = cv2.getTextSize(
+                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                x = max(0, min(int(cx) + 8, img.shape[1] - tw - 6))
+                y = max(th + 6, min(int(cy) - 8, img.shape[0] - bl - 4))
+                cv2.rectangle(img, (x, y - th - 4), (x + tw + 6, y + bl + 2),
+                              (20, 20, 20), -1)
+                cv2.putText(img, label, (x + 3, y), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, color, 1, cv2.LINE_AA)
+        if self._frozen:
+            cv2.putText(img, "FROZEN", (img.shape[1] - 110, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 255), 2,
+                        cv2.LINE_AA)
+        return img
+
+    # ---------- 查询 ----------
+    def status(self):
+        with self._lock:
+            left = self._left
+            size = [int(left.shape[1]), int(left.shape[0])] if left is not None else [0, 0]
+            return {"ok": True, "size": size, "fps": self._fps,
+                    "frozen": self._frozen, "overlay": self._overlay,
+                    "yolo": self.yolo.ok, "seg_count": len(self._seg),
+                    "depth_range": [self._depth_min, self._depth_max]}
+
+    def segments(self):
+        with self._lock:
+            seg = list(self._seg)
+        out = []
+        for inst in seg:
+            item = {"name": inst.get("name", "object"),
+                    "conf": inst.get("conf", 0.0),
+                    "color": inst.get("color", "#50dc78"),
+                    "centroid": inst.get("centroid", [0, 0]),
+                    "ok": bool(inst.get("ok")),
+                    "bbox": inst.get("bbox", [])}
+            for key in ("depth_mm", "x_mm", "y_mm", "disparity"):
+                if inst.get(key) is not None:
+                    item[key] = float(inst[key])
+            out.append(item)
+        return {"ok": True, "instances": out, "count": len(out)}
+
+    # ---------- 推流 ----------
+    def snapshot(self):
+        with self._lock:
+            return self._jpeg
+
+    def wait_jpeg(self, last_seq, timeout=2.0):
+        with self._cond:
+            if self._seq == last_seq:
+                self._cond.wait(timeout)
+            return self._jpeg, self._seq
+
+    def depth_snapshot(self, source="refined"):
+        with self._lock:
+            return self._depth_jpeg.get(source)
+
+    def wait_depth(self, source, last_seq, timeout=2.0):
+        with self._cond:
+            seq = self._depth_seq.get(source, 0)
+            if seq == last_seq:
+                self._cond.wait(timeout)
+            return (self._depth_jpeg.get(source),
+                    self._depth_seq.get(source, 0))
+
+    # ---------- 服务 ----------
+    def start(self):
+        handler = type("_MeasureHandler", (_Handler,), {"srv": self})
+        self._httpd = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
+        self._httpd.daemon_threads = True
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self):
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+
+class _Handler(BaseHTTPRequestHandler):
+    srv = None
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        srv = self.srv
+        try:
+            if path in ("/", "/index.html"):
+                self._send(srv.html.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/stream":
+                self._stream(srv)
+            elif path == "/snapshot":
+                data = srv.snapshot()
+                if data is None:
+                    self.send_error(503, "no frame yet")
+                else:
+                    self._send(data, "image/jpeg")
+            elif path == "/depth":
+                src = query.get("source", ["refined"])[0]
+                if src not in ("refined", "stereo"):
+                    src = "refined"
+                self._stream_depth(srv, src)
+            elif path == "/depth_snapshot":
+                src = query.get("source", ["refined"])[0]
+                if src not in ("refined", "stereo"):
+                    src = "refined"
+                data = srv.depth_snapshot(src)
+                if data is None:
+                    self.send_error(503, "no frame yet")
+                else:
+                    self._send(data, "image/jpeg")
+            elif path == "/api/status":
+                self._json(srv.status())
+            elif path == "/api/measure":
+                self._json(srv.measure(
+                    float(query.get("u", ["0"])[0]),
+                    float(query.get("v", ["0"])[0]),
+                    query.get("source", ["refined"])[0]))
+            elif path == "/api/distance":
+                self._json(srv.distance(
+                    float(query.get("u1", ["0"])[0]),
+                    float(query.get("v1", ["0"])[0]),
+                    float(query.get("u2", ["0"])[0]),
+                    float(query.get("v2", ["0"])[0]),
+                    query.get("source", ["refined"])[0]))
+            elif path == "/api/seg":
+                self._json(srv.segments())
+            elif path == "/api/freeze":
+                on = query.get("on", ["1"])[0].lower() not in ("0", "false", "no", "")
+                srv.set_frozen(on)
+                self._json({"ok": True, "frozen": srv.frozen})
+            elif path == "/api/overlay":
+                on = query.get("on", ["1"])[0].lower() not in ("0", "false", "no", "")
+                srv.set_overlay(on)
+                self._json({"ok": True, "overlay": on})
+            else:
+                self.send_error(404)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"ok": False, "error": str(exc)})
+
+    def _send(self, data, ctype):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(data, "application/json; charset=utf-8")
+
+    def _stream(self, srv):
+        self._stream_loop(lambda last: srv.wait_jpeg(last))
+
+    def _stream_depth(self, srv, source):
+        self._stream_loop(lambda last: srv.wait_depth(source, last))
+
+    def _stream_loop(self, getter):
+        self.send_response(200)
+        self.send_header(
+            "Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers()
+        last = -1
+        try:
+            while True:
+                data, seq = getter(last)
+                if data is None:
+                    time.sleep(0.05)
+                    continue
+                last = seq
+                self.wfile.write(b"--frame\r\n")
+                self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                self.wfile.write(
+                    ("Content-Length: %d\r\n\r\n" % len(data)).encode())
+                self.wfile.write(data)
+                self.wfile.write(b"\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
