@@ -1,5 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -21,6 +22,17 @@ def generate_launch_description():
         DeclareLaunchArgument("hggd_script", default_value=""),
         DeclareLaunchArgument("tf_fallback_latest", default_value="true"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
+        # Optional hand-eye extrinsic: base_link -> camera optical frame.
+        # Use these only until a real calibration / robot_state_publisher TF exists.
+        DeclareLaunchArgument("publish_camera_tf", default_value="false"),
+        DeclareLaunchArgument("camera_parent", default_value="base_link"),
+        DeclareLaunchArgument("camera_child", default_value="camera_optical"),
+        DeclareLaunchArgument("camera_x", default_value="0.0"),
+        DeclareLaunchArgument("camera_y", default_value="0.0"),
+        DeclareLaunchArgument("camera_z", default_value="0.0"),
+        DeclareLaunchArgument("camera_roll", default_value="0.0"),
+        DeclareLaunchArgument("camera_pitch", default_value="0.0"),
+        DeclareLaunchArgument("camera_yaw", default_value="0.0"),
     ]
 
     node = Node(
@@ -54,4 +66,22 @@ def generate_launch_description():
         ],
     )
 
-    return LaunchDescription(args + [node])
+    static_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="stereo_camera_static_tf",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("publish_camera_tf")),
+        arguments=[
+            "--x", LaunchConfiguration("camera_x"),
+            "--y", LaunchConfiguration("camera_y"),
+            "--z", LaunchConfiguration("camera_z"),
+            "--roll", LaunchConfiguration("camera_roll"),
+            "--pitch", LaunchConfiguration("camera_pitch"),
+            "--yaw", LaunchConfiguration("camera_yaw"),
+            "--frame-id", LaunchConfiguration("camera_parent"),
+            "--child-frame-id", LaunchConfiguration("camera_child"),
+        ],
+    )
+
+    return LaunchDescription(args + [node, static_tf])

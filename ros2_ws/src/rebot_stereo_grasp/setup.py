@@ -9,7 +9,11 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/launch", ["launch/grasp_bridge.launch.py"]),
+        (
+            "share/" + package_name + "/launch",
+            ["launch/grasp_bridge.launch.py", "launch/grasp_executor.launch.py",
+             "launch/pick_and_place.launch.py"],
+        ),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -20,6 +24,7 @@ setup(
     entry_points={
         "console_scripts": [
             "grasp_bridge = rebot_stereo_grasp.bridge_node:main",
+            "grasp_executor = rebot_stereo_grasp.executor_node:main",
         ],
     },
 )

@@ -194,10 +194,16 @@ colcon build --base-paths src third_party/reBotArmController_ROS2/src --symlink-
 source install/setup.bash
 ros2 launch rebot_stereo_grasp grasp_bridge.launch.py
 ros2 service call /rebot_stereo_grasp/detect std_srvs/srv/Trigger
+
+# 感知 + 执行（默认 dry-run，只打印位姿）
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py dry_run:=true
+ros2 service call /rebot_stereo_grasp/execute std_srvs/srv/Trigger
 ```
 
-输出 `base_link` 下的 `/rebot_stereo_grasp/target_pose` 和 `/rebot_stereo_grasp/width`。
-手眼标定、碰撞、MoveIt 执行和夹爪宽度映射仍待接入，详见
+输出 `base_link` 下的 `/rebot_stereo_grasp/target_pose` 和 `/rebot_stereo_grasp/width`；
+`grasp_executor` 负责 `OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT`，调用
+`/rebotarm/move_to_pose` 和 `/rebotarm/gripper/command`。
+手眼标定、碰撞、夹爪宽度标定和 Visual Servo 仍待接入，详见
 [`ros2_ws/README.md`](ros2_ws/README.md)。
 
 ## 精度与限制

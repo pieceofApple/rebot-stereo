@@ -81,6 +81,106 @@ rebot-stereo/                         # 本仓库：双目 + refined 深度 + Fa
 - `base_link` ← 相机光学系，来自 `robot_state_publisher` + 手眼标定；
 - 优先用图像时间戳，失败可回退到最新 TF（`tf_fallback_latest`）。
 
+### 2.1 执行节点 `grasp_executor`
+
+`executor_node.py` 把 `target_pose + width` 变成真机动作，默认 `dry_run`：
+
+```text
+DETECT → CHECK → COMPUTE → OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT → VERIFY
+```
+
+调用驱动已有接口：
+
+| 动作 | 接口 |
+|---|---|
+| 位姿 | `/rebotarm/move_to_pose`（`rebotarm_msgs/action/MoveToPose`） |
+| 夹爪 | `/rebotarm/gripper/command`（`control_msgs/action/GripperCommand`） |
+| 使能 | `/rebotarm/enable`（`std_srvs/srv/Trigger`，可选） |
+| 检测 | `/rebot_stereo_grasp/detect`（`std_srvs/srv/Trigger`） |
+
+发布：
+
+- `/rebot_stereo_grasp/executor_status`：当前步骤文本；
+- `/rebot_stereo_grasp/executor_events`：完整步骤日志；
+- `/rebot_stereo_grasp/pre_pose|grasp_pose|lift_pose`：RViz 预览位姿。
+
+触发一次完整抓取：
+
+```bash
+ros2 service call /rebot_stereo_grasp/execute std_srvs/srv/Trigger
+```
+
+#### 坐标与接近方向
+
+HGGD 的 `rotation` 列约定：
+
+```text
+col 0 = approach（从手到物体）
+col 1 = closing（两指闭合方向）
+col 2 = 第三轴
+```
+
+URDF 里 `end_link` 的：
+
+```text
++X = 手指伸出方向（= approach）
++Y = 两指闭合方向（= closing）
++Z = 第三轴
+```
+
+所以默认 `approach_column=0, closing_column=1, rotation_signs=[1,1,1]`，即
+`R_base_end` 直接取 HGGD 的三列。`end_link` 原点是**指尖平面**，不是物体
+中心，因此：
+
+```text
+p_end  = p_grasp + approach * finger_offset      # 让物体进入两指之间
+p_pre  = p_end   - approach * pre_grasp_clearance
+p_lift = p_end   + lift_axis  * lift_clearance
+```
+
+`finger_offset`、`pre_grasp_clearance`、`lift_clearance` 都需要按实际夹爪
+几何和桌面高度微调，先看 `[EXEC][POSE]` 日志和 RViz。
+
+#### 夹爪宽度映射
+
+HGGD 给的是米制指间距，驱动要的是电机位置。节点用线性映射：
+
+```text
+motor = close_position
+      + (width - width_at_close) / (width_at_open - width_at_close)
+      * (open_position - close_position)
+```
+
+默认 DM 参数：
+
+```text
+open_position = -5.0, close_position = 0.0
+width_at_open = 0.090, width_at_close = 0.0
+open_margin   = 0.020
+```
+
+这是**未标定**的近似值。接真机后至少要测：
+
+```text
+电机 -5.0 → 实际指间距 ? mm
+电机 -2.5 → 实际指间距 ? mm
+电机  0.0 → 实际指间距 ? mm（含手指厚度）
+```
+
+闭合策略：
+
+- `gripper_close_mode:=force`（默认）：走到 `close_position`，靠 `max_effort`
+  和 `stalled` 判断夹住；适合未知物体；
+- `gripper_close_mode:=position`：按 `width - squeeze` 算目标位置；适合刚性
+  已知物体，需要标定。
+
+`stalled=true` 视为接触物体；`reached_goal=true` 且没有 stall 会打印警告，
+表示两指可能空闭。把 `fail_on_empty_close:=true` 可以让它直接失败。
+
+> 注意：驱动的 `GripperCommand.max_effort` 目前只用于 `stalled` 判定，
+> **不是真正的力矩上限**。实际夹持力由电机的 MIT `kp` 和位置目标决定。
+> 首次接真机请先用小 `max_effort`、空载、低速确认，再抓物体。
+
 ## 3. 构建
 
 在 ROS 2 Jazzy 环境（本机用 `rebotarm-ros2:jazzy` 容器）中：
@@ -116,6 +216,21 @@ ros2 launch rebot_stereo_grasp grasp_bridge.launch.py \
   roi:=0.10,0.10,0.90,1.00
 ```
 
+如果没有 `robot_state_publisher` 或手眼标定 TF，可以先用静态外参跑通（仅用于
+调试，不能替代标定）：
+
+```bash
+ros2 launch rebot_stereo_grasp grasp_bridge.launch.py \
+  camera_frame:=camera_optical \
+  publish_camera_tf:=true \
+  camera_x:=0.30 camera_y:=0.0 camera_z:=0.40 \
+  camera_roll:=0.0 camera_pitch:=0.0 camera_yaw:=0.0
+```
+
+`camera_x/y/z` 是 `base_link` 到相机光学原点的平移，`camera_roll/pitch/yaw`
+是固定轴 RPY（弧度）。真实手眼标定建议用 `AX=XB` 或 MoveIt 的
+`handeye_calibration`，并把结果交给 `robot_state_publisher`。
+
 触发：
 
 ```bash
@@ -124,6 +239,53 @@ ros2 topic echo /rebot_stereo_grasp/target_pose --once
 ros2 topic echo /rebot_stereo_grasp/width --once
 ros2 topic echo /rebot_stereo_grasp/debug --once
 ```
+
+### 只跑感知（dry-run 预览）
+
+```bash
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
+  dry_run:=true \
+  camera_frame:=camera_optical \
+  roi:=0.10,0.10,0.90,1.00
+```
+
+然后触发一次：
+
+```bash
+ros2 service call /rebot_stereo_grasp/execute std_srvs/srv/Trigger
+ros2 topic echo /rebot_stereo_grasp/executor_events
+```
+
+`dry_run:=true` 只打印 `[EXEC][POSE]` 和 `[EXEC][...] DRY-RUN`，不会给驱动发动作。
+在 RViz 里看 `/rebot_stereo_grasp/pre_pose|grasp_pose|lift_pose` 三个
+`PoseStamped`，确认接近方向、指尖偏移和抬升高度。
+
+### 接真机
+
+先启动驱动并确认：
+
+```bash
+ros2 launch rebotarm_bringup driver.launch.py
+ros2 service call /rebotarm/enable std_srvs/srv/Trigger
+ros2 topic echo /rebotarm/arm_status --once
+```
+
+再把 `dry_run` 关掉：
+
+```bash
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
+  dry_run:=false \
+  auto_enable:=true \
+  camera_frame:=camera_optical \
+  pre_grasp_clearance:=0.08 \
+  finger_offset:=0.02 \
+  lift_clearance:=0.06 \
+  gripper_close_mode:=force \
+  gripper_max_effort:=1.0
+```
+
+第一次务必先小幅运动、低速、空载，确认 `[EXEC][APPROACH]` 的目标位姿和
+RViz 一致，再抓真实物体。急停优先，不要只依赖软件停止。
 
 ### HGGD 解释器
 
@@ -167,16 +329,61 @@ PASS
 
 这验证了：服务、图像缓存、临时文件、`.npy` 读取、TF 变换、位姿发布。
 
+### 执行器（无硬件）
+
+Dry-run，验证位姿编排和夹爪映射：
+
+```bash
+# 终端 A
+ros2 run rebot_stereo_grasp grasp_executor --ros-args \
+  -p dry_run:=true -p auto_detect:=false
+
+# 终端 B
+python3 test/executor_dry_run_test.py
+```
+
+接假机械臂 action server，验证真实动作顺序：
+
+```bash
+# 终端 A
+ros2 run rebot_stereo_grasp grasp_executor --ros-args \
+  -p dry_run:=false -p auto_detect:=false
+
+# 终端 B
+python3 test/executor_smoke_test.py
+```
+
+预期：
+
+```text
+move 1: (0.3000, 0.0000, 0.2600) 4.00s   # PRE_GRASP
+move 2: (0.3000, 0.0000, 0.1800) 3.00s   # APPROACH
+move 3: (0.3000, 0.0000, 0.2400) 3.00s   # LIFT
+gripper 1: pos=-3.8889 effort=1.000
+gripper 2: pos=0.0000 effort=1.000
+PASS
+```
+
+全链路（假相机 → bridge → executor，dry-run）：
+
+```bash
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
+  dry_run:=true camera_frame:=camera_optical \
+  hggd_script:=$PWD/test/fake_hggd.py hggd_python:=/usr/bin/python3
+
+python3 test/full_chain_test.py
+```
+
 ## 6. 还没接的部分
 
 按优先级：
 
 1. **手眼标定**：`T_base_cam` 目前依赖外部 TF；真机需要 `T_end_cam` 和当前 FK。
-2. **执行节点**：把 `target_pose` + `width` 接到 MoveIt 或 `/rebotarm/move_to_pose`，先 `dry_run`。
-3. **夹爪映射**：`width` 米 → `gripper` 电机位置；闭合电流/限位。
-4. **碰撞检测**：桌面、物体、接近走廊、两指扫掠体。
-5. **状态机**：DETECT → PLAN → APPROACH → CLOSE → LIFT → VERIFY → RETRY。
-6. **安全**：看门狗、超时、`/rebotarm/disable`、硬件急停。
+2. **夹爪标定**：`width` 米 → `gripper` 电机位置目前是线性近似，需要用实测表替换。
+3. **碰撞检测**：桌面、物体、接近走廊、两指扫掠体；当前 `move_to_pose` 只做 IK/轨迹。
+4. **MoveIt 规划**：复杂避障时把 `pre/grasp/lift` 转成 MoveIt 目标，走 `follow_joint_trajectory`。
+5. **复检与重试**：抬升后重新检测/称重，失败自动重抓。
+6. **安全**：看门狗、超时、`/rebotarm/disable`、硬件急停；当前已有单步超时和 `dry_run`。
 
 ## 7. 与仿真策略的差异
 

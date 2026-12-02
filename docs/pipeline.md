@@ -13,8 +13,10 @@
 被动双目 → 连续深度 → 类无关分割 → 每个物体的 6-DoF 抓取位姿（左相机坐标系）
 ```
 
-**尚未实现真机执行段。** 仓库内没有手眼标定、抓取碰撞检测、逆解/轨迹规划、
-CAN 驱动和夹爪控制；这些只有方案文档，没有运行代码。
+**感知段已打通，真机执行段已接上第一版。** 仓库内有 HGGD → `base_link` 位姿桥
+（`ros2_ws/src/rebot_stereo_grasp`）和执行节点 `grasp_executor`，通过官方
+`reBotArmController_ROS2` 的 `/rebotarm/move_to_pose` 与 `/rebotarm/gripper/command`
+驱动机械臂和夹爪。手眼标定、碰撞检测、夹爪宽度标定仍未完成，见第 5 节。
 
 本文说明：
 
@@ -432,18 +434,18 @@ cv2.minAreaRect → 短边/长边/中心/角度
 - 抓取分数，可用于多目标选择；
 - 左相机点云 `cloud.ply`，可用于碰撞检查。
 
-### 5.2 还没有
+### 5.2 已有 / 仍缺
 
 | 环节 | 现状 |
 |---|---|
-| 手眼标定 `T_base_cam` | 仓库没有，docs 里只有方案 |
-| 相机 → 机械臂 base 变换 | 没有 |
-| 抓取碰撞检测 | HGGD 原版依赖 `cupoch`（CUDA-only），当前未替换 |
-| 逆解 / 轨迹规划 | 没有 MoveIt 或其他规划器 |
-| CAN 驱动 B601-DM | 没有 |
-| 夹爪控制 | 没有 |
-| 抓取闭环 / 失败重试 | 没有 |
-| 力 / 电流检测 | 没有 |
+| 手眼标定 `T_base_cam` | 仍未标定；`grasp_executor` 依赖外部 TF |
+| 相机 → 机械臂 base 变换 | `bridge_node` 通过 TF 完成 `T_base_grasp = T_base_cam · T_cam_grasp` |
+| 抓取碰撞检测 | HGGD 原版依赖 `cupoch`（CUDA-only），仍未替换；`move_to_pose` 不做碰撞 |
+| 逆解 / 轨迹规划 | 官方驱动 `MoveToPose` 内部做 IK + 轨迹；复杂避障仍需 MoveIt |
+| CAN 驱动 B601-DM | 已接官方 `reBotArmController_ROS2` + `reBotArm_control_py`（Docker `rebotarm-ros2:jazzy`） |
+| 夹爪控制 | `grasp_executor` 调 `/rebotarm/gripper/command`；宽度映射仍是线性近似 |
+| 抓取闭环 / 失败重试 | 抬升后没有复检；CLOSE 的 `stalled/reached_goal` 已记录 |
+| 力 / 电流检测 | 驱动回报 `effort`；`max_effort` 目前只用于 stall 判定，不是力限 |
 
 B601-DM 约束：
 
@@ -474,6 +476,17 @@ IDLE
 
 ```text
 p_pre = p_grasp - d_approach · R[:,0]
+```
+
+`ros2_ws/src/rebot_stereo_grasp/rebot_stereo_grasp/executor_node.py` 已实现
+`DETECT → CHECK → COMPUTE → OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT`
+（默认 `dry_run:=true`）。目前 `p_pre` 从**指尖目标位姿**回退，并增加
+`finger_offset` 让物体进入两指之间：
+
+```text
+p_end  = p_grasp + approach * finger_offset
+p_pre  = p_end   - approach * pre_grasp_clearance
+p_lift = p_end   + lift_axis  * lift_clearance
 ```
 
 碰撞检查至少覆盖：
@@ -538,5 +551,6 @@ CPU（Ryzen 8845HS）：
 
 > 已经打通“双目 → 连续深度 → 类无关分割 → 每个物体的 6-DoF 抓取位姿”，
 > 并针对近距离饱和、多物体歧义、薄突出物和 HGGD 盒体失败做了专门修正；
-> 但“抓取位姿 → 机械臂执行”仍缺手眼标定、碰撞、规划和 CAN 驱动，
-> 这一段目前只有方案，没有代码。
+> “抓取位姿 → 机械臂执行”已接上官方驱动和 `grasp_executor`
+> （`OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT`），但手眼标定、碰撞检测、
+> 夹爪宽度标定和抬升后复检仍未完成，真机首次运行必须保持 `dry_run` 并现场确认。

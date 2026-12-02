@@ -1,0 +1,549 @@
+"""Execution node: HGGD target pose -> real reBotArm motion + gripper.
+
+The bridge (``bridge_node``) only produces a grasp pose in ``base_link`` and a
+metre-wide gripper opening. This node turns that into the physical sequence:
+
+    DETECT -> COMPUTE -> OPEN -> PRE_GRASP -> APPROACH -> CLOSE -> LIFT -> VERIFY
+
+It talks to the official driver through the interfaces it already exposes:
+
+    /rebotarm/move_to_pose      rebotarm_msgs/action/MoveToPose
+    /rebotarm/gripper/command   control_msgs/action/GripperCommand
+    /rebotarm/enable            std_srvs/srv/Trigger (optional)
+
+Real motion is disabled by default through ``dry_run:=true``. Enable it only
+after the printed poses and an RViz preview have been checked.
+
+Logs are tagged ``[EXEC][STEP]`` so a failed run can be traced step by step.
+"""
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+import rclpy
+from control_msgs.action import GripperCommand
+from geometry_msgs.msg import PoseStamped
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Float32, String
+from std_srvs.srv import Trigger
+
+try:  # the executor can still dry-run without the driver messages
+    from rebotarm_msgs.action import MoveToPose
+except ImportError:  # pragma: no cover - depends on the workspace
+    MoveToPose = None
+
+from .geometry import (
+    make_pose_stamped,
+    matrix_to_quat,
+    matrix_to_rpy,
+    pose_to_matrix,
+)
+
+
+def _fmt(v) -> str:
+    return "[" + ", ".join("%+.4f" % float(x) for x in v) + "]"
+
+
+class GraspExecutor(Node):
+    def __init__(self) -> None:
+        super().__init__("grasp_executor")
+        self._cb = ReentrantCallbackGroup()
+        self._busy = False
+        self._pose = None
+        self._width = None
+        self._pose_time = 0.0
+
+        # topics / services
+        self.declare_parameter("target_topic", "/rebot_stereo_grasp/target_pose")
+        self.declare_parameter("width_topic", "/rebot_stereo_grasp/width")
+        self.declare_parameter("detect_service", "/rebot_stereo_grasp/detect")
+        self.declare_parameter("execute_service", "/rebot_stereo_grasp/execute")
+        self.declare_parameter("base_frame", "base_link")
+        self.declare_parameter("move_action", "/rebotarm/move_to_pose")
+        self.declare_parameter("gripper_action", "/rebotarm/gripper/command")
+        self.declare_parameter("enable_service", "/rebotarm/enable")
+
+        # behaviour
+        self.declare_parameter("dry_run", True)
+        self.declare_parameter("auto_detect", True)
+        self.declare_parameter("auto_enable", False)
+        self.declare_parameter("pose_max_age", 5.0)
+        self.declare_parameter("execute_timeout", 120.0)
+        self.declare_parameter("publish_debug_poses", True)
+
+        # grasp geometry (metres)
+        self.declare_parameter("pre_grasp_clearance", 0.08)
+        self.declare_parameter("finger_offset", 0.02)
+        self.declare_parameter("lift_clearance", 0.06)
+        self.declare_parameter("lift_axis", [0.0, 0.0, 1.0])
+        self.declare_parameter("approach_column", 0)
+        self.declare_parameter("closing_column", 1)
+        self.declare_parameter("rotation_signs", [1.0, 1.0, 1.0])
+        self.declare_parameter("min_grasp_width", 0.005)
+        self.declare_parameter("max_grasp_width", 0.090)
+
+        # motion
+        self.declare_parameter("move_duration", 4.0)
+        self.declare_parameter("approach_duration", 3.0)
+        self.declare_parameter("lift_duration", 3.0)
+        self.declare_parameter("motion_timeout", 20.0)
+
+        # gripper
+        self.declare_parameter("gripper_open_position", -5.0)
+        self.declare_parameter("gripper_close_position", 0.0)
+        self.declare_parameter("gripper_width_at_open", 0.090)
+        self.declare_parameter("gripper_width_at_close", 0.0)
+        self.declare_parameter("gripper_open_margin", 0.02)
+        self.declare_parameter("gripper_close_mode", "force")  # force | position
+        self.declare_parameter("gripper_close_squeeze", 0.002)
+        self.declare_parameter("gripper_max_effort", 1.0)
+        self.declare_parameter("gripper_timeout", 6.0)
+        self.declare_parameter("fail_on_empty_close", False)
+
+        qos = QoSProfile(
+            depth=10,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.create_subscription(
+            PoseStamped, self._p("target_topic"), self._on_pose, qos,
+            callback_group=self._cb,
+        )
+        self.create_subscription(
+            Float32, self._p("width_topic"), self._on_width, qos,
+            callback_group=self._cb,
+        )
+
+        self._status_pub = self.create_publisher(
+            String, "/rebot_stereo_grasp/executor_status", 10
+        )
+        self._event_pub = self.create_publisher(
+            String, "/rebot_stereo_grasp/executor_events", 50
+        )
+        self._pre_pub = self.create_publisher(
+            PoseStamped, "/rebot_stereo_grasp/pre_pose", 10
+        )
+        self._grasp_pub = self.create_publisher(
+            PoseStamped, "/rebot_stereo_grasp/grasp_pose", 10
+        )
+        self._lift_pub = self.create_publisher(
+            PoseStamped, "/rebot_stereo_grasp/lift_pose", 10
+        )
+
+        self._move_client = (
+            ActionClient(self, MoveToPose, self._p("move_action"),
+                         callback_group=self._cb)
+            if MoveToPose is not None else None
+        )
+        self._gripper_client = ActionClient(
+            self, GripperCommand, self._p("gripper_action"),
+            callback_group=self._cb,
+        )
+        self._detect_client = self.create_client(
+            Trigger, self._p("detect_service"), callback_group=self._cb
+        )
+        self._enable_client = self.create_client(
+            Trigger, self._p("enable_service"), callback_group=self._cb
+        )
+
+        self.create_service(
+            Trigger, self._p("execute_service"), self._on_execute,
+            callback_group=self._cb,
+        )
+
+        self.get_logger().info(
+            "[EXEC] ready dry_run=%s auto_detect=%s base=%s move=%s gripper=%s"
+            % (self._p("dry_run"), self._p("auto_detect"), self._p("base_frame"),
+               self._p("move_action"), self._p("gripper_action"))
+        )
+
+    # ------------------------------------------------------------------ #
+    def _p(self, name):
+        return self.get_parameter(name).value
+
+    def _log(self, step: str, msg: str) -> None:
+        text = "[EXEC][%s] %s" % (step, msg)
+        self.get_logger().info(text)
+        self._status_pub.publish(String(data=text))
+        self._event_pub.publish(String(data=text))
+
+    def _warn(self, step: str, msg: str) -> None:
+        text = "[EXEC][%s] %s" % (step, msg)
+        self.get_logger().warn(text)
+        self._status_pub.publish(String(data=text))
+        self._event_pub.publish(String(data=text))
+
+    def _on_pose(self, msg: PoseStamped) -> None:
+        self._pose = msg
+        self._pose_time = time.monotonic()
+        p = msg.pose.position
+        self.get_logger().debug(
+            "[EXEC][INPUT] target_pose %.4f %.4f %.4f frame=%s"
+            % (p.x, p.y, p.z, msg.header.frame_id)
+        )
+
+    def _on_width(self, msg: Float32) -> None:
+        self._width = float(msg.data)
+
+    # ------------------------------------------------------------------ #
+    def _wait_future(self, future, timeout: float, label: str):
+        deadline = time.monotonic() + float(timeout)
+        while not future.done():
+            if time.monotonic() > deadline:
+                raise TimeoutError("%s timed out after %.1fs" % (label, timeout))
+            time.sleep(0.02)
+        return future.result()
+
+    def _call_trigger(self, client, label: str, timeout: float = 5.0):
+        if not client.wait_for_service(timeout_sec=timeout):
+            raise RuntimeError("%s service not available" % label)
+        self._log(label.upper(), "calling")
+        future = client.call_async(Trigger.Request())
+        result = self._wait_future(future, timeout, label)
+        self._log(
+            label.upper(),
+            "success=%s message=%s" % (result.success, result.message),
+        )
+        return result
+
+    def _send_move(self, T: np.ndarray, duration: float, label: str) -> None:
+        pose = make_pose_stamped(T, self._p("base_frame"))
+        p = pose.pose.position
+        rpy = matrix_to_rpy(T[:3, :3])
+        self._log(
+            label,
+            "target xyz=%s rpy_deg=%s duration=%.2fs"
+            % (
+                _fmt([p.x, p.y, p.z]),
+                _fmt([np.degrees(v) for v in rpy]),
+                duration,
+            ),
+        )
+        if self._p("dry_run"):
+            self._log(label, "DRY-RUN: not sending MoveToPose")
+            return
+        if self._move_client is None:
+            raise RuntimeError(
+                "rebotarm_msgs not available; cannot send MoveToPose"
+            )
+        if not self._move_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError(
+                "%s action not available" % self._p("move_action")
+            )
+        goal = MoveToPose.Goal()
+        goal.target_pose = pose.pose
+        goal.duration = float(duration)
+        send = self._wait_future(
+            self._move_client.send_goal_async(goal), 10.0, label + " send"
+        )
+        if send is None or not send.accepted:
+            raise RuntimeError("%s goal rejected" % label)
+        self._log(label, "goal accepted; waiting for result")
+        result = self._wait_future(
+            send.get_result_async(),
+            float(self._p("motion_timeout")) + duration,
+            label + " result",
+        )
+        r = result.result
+        self._log(label, "done success=%s message=%s" % (r.success, r.message))
+        if not r.success:
+            raise RuntimeError("%s failed: %s" % (label, r.message))
+
+    def _send_gripper(self, position: float, effort: float, label: str):
+        self._log(
+            label,
+            "target_position=%.4f max_effort=%.4f" % (position, effort),
+        )
+        if self._p("dry_run"):
+            self._log(label, "DRY-RUN: not sending GripperCommand")
+            return None
+        if not self._gripper_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError(
+                "%s action not available" % self._p("gripper_action")
+            )
+        goal = GripperCommand.Goal()
+        goal.command.position = float(position)
+        goal.command.max_effort = float(effort)
+        send = self._wait_future(
+            self._gripper_client.send_goal_async(goal), 10.0, label + " send"
+        )
+        if send is None or not send.accepted:
+            raise RuntimeError("%s goal rejected" % label)
+        result = self._wait_future(
+            send.get_result_async(),
+            float(self._p("gripper_timeout")) + 5.0,
+            label + " result",
+        )
+        r = result.result
+        self._log(
+            label,
+            "done position=%.4f effort=%.4f stalled=%s reached_goal=%s"
+            % (r.position, r.effort, r.stalled, r.reached_goal),
+        )
+        return r
+
+    # ------------------------------------------------------------------ #
+    def _width_to_position(self, width: float) -> float:
+        w_open = float(self._p("gripper_width_at_open"))
+        w_close = float(self._p("gripper_width_at_close"))
+        p_open = float(self._p("gripper_open_position"))
+        p_close = float(self._p("gripper_close_position"))
+        span = w_open - w_close
+        frac = 0.0 if abs(span) < 1e-9 else (width - w_close) / span
+        frac = max(0.0, min(1.0, frac))
+        return p_close + frac * (p_open - p_close)
+
+    def _position_to_width(self, position: float) -> float:
+        w_open = float(self._p("gripper_width_at_open"))
+        w_close = float(self._p("gripper_width_at_close"))
+        p_open = float(self._p("gripper_open_position"))
+        p_close = float(self._p("gripper_close_position"))
+        span = p_open - p_close
+        frac = 0.0 if abs(span) < 1e-9 else (position - p_close) / span
+        frac = max(0.0, min(1.0, frac))
+        return w_close + frac * (w_open - w_close)
+
+    def _build_frames(self, pose_msg: PoseStamped, width: float):
+        T_base_grasp = pose_to_matrix(pose_msg.pose)
+        if pose_msg.header.frame_id and pose_msg.header.frame_id != self._p("base_frame"):
+            raise RuntimeError(
+                "target pose frame is %r, expected %r"
+                % (pose_msg.header.frame_id, self._p("base_frame"))
+            )
+
+        ac = int(self._p("approach_column"))
+        cc = int(self._p("closing_column"))
+        if ac == cc or ac not in (0, 1, 2) or cc not in (0, 1, 2):
+            raise RuntimeError("invalid approach/closing axis configuration")
+        third = 3 - ac - cc
+        signs = [float(x) for x in self._p("rotation_signs")]
+        if len(signs) != 3:
+            raise RuntimeError("rotation_signs must have three entries")
+        cols = [signs[i] * T_base_grasp[:3, idx] for i, idx in enumerate((ac, cc, third))]
+        R_end = np.column_stack(cols)
+        # re-orthonormalise in case the grasp matrix has small numerical noise
+        u, _, vt = np.linalg.svd(R_end)
+        R_end = u @ vt
+        if np.linalg.det(R_end) < 0.0:
+            R_end[:, 2] *= -1.0
+        approach = T_base_grasp[:3, ac].copy()
+        approach /= max(np.linalg.norm(approach), 1e-9)
+
+        p_grasp = T_base_grasp[:3, 3].copy()
+        finger_offset = float(self._p("finger_offset"))
+        p_tcp = p_grasp + approach * finger_offset
+        p_pre = p_tcp - approach * float(self._p("pre_grasp_clearance"))
+
+        lift_axis = np.asarray(self._p("lift_axis"), dtype=np.float64).reshape(-1)
+        if lift_axis.size != 3:
+            raise RuntimeError("lift_axis must have three entries")
+        if np.linalg.norm(lift_axis) < 1e-9:
+            lift_dir = -approach
+        else:
+            lift_dir = lift_axis / np.linalg.norm(lift_axis)
+        p_lift = p_tcp + lift_dir * float(self._p("lift_clearance"))
+
+        def make(p):
+            T = np.eye(4)
+            T[:3, :3] = R_end
+            T[:3, 3] = p
+            return T
+
+        return {
+            "grasp": T_base_grasp,
+            "end": make(p_tcp),
+            "pre": make(p_pre),
+            "lift": make(p_lift),
+            "approach": approach,
+            "lift_dir": lift_dir,
+            "width": float(width),
+            "R_end": R_end,
+        }
+
+    # ------------------------------------------------------------------ #
+    def _ensure_pose(self) -> None:
+        if self._p("auto_detect"):
+            try:
+                self._call_trigger(self._detect_client, "detect")
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError("auto detect failed: %s" % exc)
+        if self._pose is None:
+            raise RuntimeError(
+                "no target pose; publish %s or enable auto_detect"
+                % self._p("target_topic")
+            )
+        age = time.monotonic() - self._pose_time
+        max_age = float(self._p("pose_max_age"))
+        if max_age > 0.0 and age > max_age:
+            raise RuntimeError(
+                "target pose is stale (%.1fs > %.1fs)" % (age, max_age)
+            )
+        self._log("POSE", "using grasp pose age=%.2fs" % age)
+
+    def _publish_debug(self, frames, stamp) -> None:
+        if not self._p("publish_debug_poses"):
+            return
+        frame = self._p("base_frame")
+        self._pre_pub.publish(make_pose_stamped(frames["pre"], frame, stamp))
+        self._grasp_pub.publish(make_pose_stamped(frames["end"], frame, stamp))
+        self._lift_pub.publish(make_pose_stamped(frames["lift"], frame, stamp))
+
+    def _run_sequence(self):
+        self._log("BEGIN", "dry_run=%s" % self._p("dry_run"))
+
+        if self._p("auto_enable") and not self._p("dry_run"):
+            self._call_trigger(self._enable_client, "enable")
+
+        self._ensure_pose()
+        if self._width is None:
+            raise RuntimeError(
+                "no gripper width received on %s" % self._p("width_topic")
+            )
+        width = float(self._width)
+        w_min = float(self._p("min_grasp_width"))
+        w_max = float(self._p("max_grasp_width"))
+        self._log("CHECK", "grasp width=%.1f mm (limits %.1f..%.1f mm)"
+                  % (width * 1000.0, w_min * 1000.0, w_max * 1000.0))
+        if width < w_min or width > w_max:
+            raise RuntimeError(
+                "grasp width %.1f mm outside [%.1f, %.1f] mm"
+                % (width * 1000.0, w_min * 1000.0, w_max * 1000.0)
+            )
+
+        frames = self._build_frames(self._pose, width)
+        self._publish_debug(frames, self._pose.header.stamp)
+        self._log("FRAME", "approach=%s lift_dir=%s"
+                  % (_fmt(frames["approach"]), _fmt(frames["lift_dir"])))
+        for name in ("grasp", "pre", "end", "lift"):
+            T = frames[name]
+            qx, qy, qz, qw = matrix_to_quat(T[:3, :3])
+            self._log(
+                "POSE",
+                "%s xyz=%s quat=[%+.4f, %+.4f, %+.4f, %+.4f]"
+                % (name, _fmt(T[:3, 3]), qx, qy, qz, qw),
+            )
+
+        open_width = min(w_max, width + float(self._p("gripper_open_margin")))
+        open_pos = self._width_to_position(open_width)
+        self._log(
+            "OPEN",
+            "open to %.1f mm -> motor %.3f rad"
+            % (open_width * 1000.0, open_pos),
+        )
+        self._send_gripper(
+            open_pos, float(self._p("gripper_max_effort")), "OPEN"
+        )
+
+        self._send_move(
+            frames["pre"], float(self._p("move_duration")), "PRE_GRASP"
+        )
+        self._send_move(
+            frames["end"], float(self._p("approach_duration")), "APPROACH"
+        )
+
+        close_result = None
+        mode = str(self._p("gripper_close_mode")).lower()
+        if mode == "position":
+            close_width = max(0.0, width - float(self._p("gripper_close_squeeze")))
+            close_pos = self._width_to_position(close_width)
+            self._log(
+                "CLOSE",
+                "position mode: object %.1f mm - squeeze %.1f mm -> motor %.3f rad"
+                % (width * 1000.0,
+                   float(self._p("gripper_close_squeeze")) * 1000.0,
+                   close_pos),
+            )
+        else:
+            close_pos = float(self._p("gripper_close_position"))
+            self._log(
+                "CLOSE",
+                "force mode: drive to %.3f rad with max_effort %.3f"
+                % (close_pos, float(self._p("gripper_max_effort"))),
+            )
+        close_result = self._send_gripper(
+            close_pos, float(self._p("gripper_max_effort")), "CLOSE"
+        )
+        if close_result is not None:
+            implied = self._position_to_width(close_result.position)
+            self._log(
+                "CLOSE",
+                "final position=%.3f rad (~%.1f mm) stalled=%s reached_goal=%s"
+                % (close_result.position, implied * 1000.0,
+                   close_result.stalled, close_result.reached_goal),
+            )
+            if mode == "force" and close_result.reached_goal and not close_result.stalled:
+                text = "fingers reached close target without stalling; object may be missed"
+                if self._p("fail_on_empty_close"):
+                    raise RuntimeError(text)
+                self._warn("VERIFY", text)
+            elif close_result.stalled:
+                self._log("VERIFY", "gripper stalled on an object (expected contact)")
+            elif not close_result.reached_goal:
+                self._warn(
+                    "VERIFY",
+                    "gripper neither reached the target nor stalled; "
+                    "raise/lower gripper_max_effort or check the motor",
+                )
+
+        self._send_move(
+            frames["lift"], float(self._p("lift_duration")), "LIFT"
+        )
+
+        self._log("DONE", "sequence complete")
+        return True, "grasp sequence complete"
+
+    # ------------------------------------------------------------------ #
+    def _on_execute(self, _request, response):
+        if self._busy:
+            response.success = False
+            response.message = "execution already running"
+            return response
+        self._busy = True
+        outcome = {"ok": False, "msg": "unknown error"}
+        done = threading.Event()
+
+        def worker():
+            try:
+                outcome["ok"], outcome["msg"] = self._run_sequence()
+            except Exception as exc:  # noqa: BLE001
+                outcome["ok"] = False
+                outcome["msg"] = str(exc)
+                self._warn("FAIL", str(exc))
+            finally:
+                self._busy = False
+                done.set()
+
+        threading.Thread(target=worker, daemon=True).start()
+        timeout = float(self._p("execute_timeout"))
+        if not done.wait(timeout=max(0.1, timeout)):
+            response.success = False
+            response.message = "execution still running after %.1fs" % timeout
+            return response
+        response.success = bool(outcome["ok"])
+        response.message = str(outcome["msg"])
+        return response
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = GraspExecutor()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
