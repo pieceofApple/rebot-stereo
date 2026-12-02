@@ -171,7 +171,8 @@ python3 tools/hggd/stereo_hggd.py --camera 0 --work 960
 默认使用 `refined` 连续深度（mono 骨架 + 双目残差校正），
 并把检测限制在 `--roi 0.15,0.20,0.75,1.00` 桌面工作区；
 YOLO 默认剔除 `person`，可用 `--target "cell phone"` / `cup` / `keyboard`
-把 ROI 锁到指定目标。输出热力图、2D 矩形、3D 坐标轴和 `grasps.json`。
+把 ROI 和实例掩码锁到指定目标；YOLO 认不出的物体用 `--mask target_mask.png`
+提供自定义二值掩码。输出热力图、2D 矩形、3D 坐标轴和 `grasps.json`。
 工作距离 **0.15–1.0 m**，夹爪宽度上限 90 mm。
 全画幅或裸 SGBM 的对比结果、以及“看起来偏移”的原因见
 [`tools/hggd/README.md`](tools/hggd/README.md)；RK3588 细节见

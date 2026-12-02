@@ -50,8 +50,11 @@ python3 tools/hggd/stereo_hggd.py --image samples/stereo_capture_test.jpg --work
 # 3) 已对齐的 RGB + 深度 PNG（例如 Gemini 2 输出）
 python3 tools/hggd/stereo_hggd.py --rgb left.png --depth depth.png
 
-# 指定目标（YOLO 类别；自动裁剪到目标周围）
+# 指定目标（YOLO 类别；自动裁剪 + 实例掩码，掩码外热力图清零）
 python3 tools/hggd/stereo_hggd.py --camera 0 --target "cell phone"
+
+# 自定义目标掩码（白色=允许区域；适合 YOLO 认不出的物体）
+python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
 
 # 全画幅（不裁剪；适合调试，不建议直接抓取）
 python3 tools/hggd/stereo_hggd.py --camera 0 --roi 0,0,1,1
@@ -87,6 +90,8 @@ tools/hggd/out/
 | 本机桌面帧（有人的手臂） | refined | 默认 + 人掩码 | 27 | 8 | 手臂被移除，最高分落到左下电缆 |
 | 本机桌面帧（有人的手臂） | refined | `--target "cell phone"` | 27 | 4 | ROI 锁到黑盒，宽度 21–32 mm |
 | 本机桌面帧 | refined | `--target keyboard` | 30 | 11 | 坐标轴落在键盘键帽上 |
+| 鼠标/收纳袋/发射器，~0.19 m | 裸 SGBM | 默认 | 29 | 6 | 19 个中心无深度；抓取落在鼠标/边缘 |
+| 鼠标/收纳袋/发射器，~0.19 m | refined | `--mask pouch.png` | 7 | 4 | 4 个抓取全在收纳袋上，宽度 15–24 mm |
 | 本机天花板帧（~1.38 m） | refined | 默认 | — | 0 | 超出 0.15–1.0 m 工作距离 |
 
 CPU（Ryzen 8845HS）耗时约 **0.25–0.37 s/帧**（含 PointNet/LocalNet）；
@@ -108,8 +113,13 @@ CPU（Ryzen 8845HS）耗时约 **0.25–0.37 s/帧**（含 PointNet/LocalNet）�
    否则宽度会放大 3–4 倍。`run(roi=...)` 已统一处理。
 
 修正后：热力图在 ROI 内落在键盘/黑盒上，6D 宽度 40–89 mm，
-坐标轴与物体重合。注意 HGGD 仍会把键盘当成一个大可抓物；
-真实抓取前建议用 YOLO 掩码或目标框把 ROI 收得更紧。
+坐标轴与物体重合。
+
+**单物体 vs 多物体**：平面上只有一个物体时，HGGD 没有竞争，结果通常
+可用；桌面上同时有鼠标、收纳袋、发射器时，它会按自己的“可抓性”排序，
+可能选中鼠标而不是你想要的收纳袋。这不是深度/坐标错，而是**目标歧义**。
+解决办法是 `--target`（YOLO 类别 + 实例掩码）或 `--mask`（任意自定义掩码）：
+把掩码外的热力图清零，多物体场景就退化成单物体场景。
 
 ## 目标选择（YOLO region steering）
 
@@ -120,15 +130,23 @@ HGGD 只看“哪里像可抓物”，不知道你想抓哪个。桌面上的键
 # 1) 作用域 ROI：只保留桌面区域（默认已是 B601 桌面）
 python3 tools/hggd/stereo_hggd.py --camera 0 --roi 0.15,0.20,0.75,1.00
 
-# 2) 指定目标：用 YOLO11n-seg 找到目标，自动裁一个带 25% padding 的 ROI
+# 2) 指定目标：YOLO11n-seg 找到目标 -> ROI + 实例掩码
+#    掩码外的热力图会被清零，多物体场景退化成“单物体”场景
 python3 tools/hggd/stereo_hggd.py --camera 0 --target "cell phone"
 python3 tools/hggd/stereo_hggd.py --camera 0 --target cup
 python3 tools/hggd/stereo_hggd.py --camera 0 --target keyboard
+
+# 3) 自定义掩码：YOLO 认不出的物体（绿色收纳袋、饼干袋、黑盒等）
+#    白色=允许区域；ROI 自动取掩码外接框
+python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
 ```
 
 `person` 默认会被 YOLO 掩码从热力图中剔除（`--no-exclude-person` 关闭），
 避免把操作员的手臂当成抓取目标。YOLO 首次加载约 1.5–2 s，
 之后可以复用同一个 `YOLO` 实例做逐帧推理。
+
+实测：绿色收纳袋 YOLO 不识别，用颜色阈值生成 `target_mask.png` 后，
+同一帧从“鼠标/边缘 6 个抓取”变成“收纳袋上 4 个抓取（宽度 15–24 mm）”。
 
 ## 坐标与预处理约定（重要）
 

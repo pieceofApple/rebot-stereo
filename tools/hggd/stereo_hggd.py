@@ -142,24 +142,29 @@ def draw_rects(img, grasps, roi, iw, ih, limit=12):
     return out
 
 
-def draw_heatmap(img, loc_map, roi, mask=None):
-    """Overlay the (320x160) heat-map only inside the ROI."""
+def draw_heatmap(img, loc_map, roi, suppress=None, outline=None, label=None):
+    """Overlay the heat-map inside the ROI.
+
+    ``suppress`` zeroes pixels (person / background), ``outline`` draws
+    the kept object (target mask or person mask) and ``label`` annotates it.
+    """
     x0, y0, x1, y1 = roi
     loc = loc_map[0, 0].detach().cpu().numpy()
     loc = (loc - loc.min()) / (loc.max() - loc.min() + 1e-9)
     hm = cv2.resize(np.ascontiguousarray(loc.T), (x1 - x0, y1 - y0))
-    if mask is not None:
+    if suppress is not None:
         hm = hm.copy()
-        hm[mask[y0:y1, x0:x1]] = 0.0
+        hm[suppress[y0:y1, x0:x1]] = 0.0
     out = img.copy()
     heat = cv2.applyColorMap((hm * 255).astype(np.uint8), cv2.COLORMAP_JET)
     out[y0:y1, x0:x1] = cv2.addWeighted(out[y0:y1, x0:x1], 0.45, heat, 0.55, 0)
-    if mask is not None and mask.any():
-        contours, _ = cv2.findContours(mask.astype(np.uint8),
+    if outline is not None and outline.any():
+        contours, _ = cv2.findContours(outline.astype(np.uint8),
                                        cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(out, contours, -1, (255, 255, 255), 2)
-        cv2.putText(out, "person excluded", (x0 + 6, max(16, y0 + 18)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        if label:
+            cv2.putText(out, label, (x0 + 6, max(16, y0 + 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     return out
 
 
@@ -221,41 +226,52 @@ def person_mask_from(res, shape):
 
 
 def target_roi_from(res, target, shape, pad=0.25):
-    """Crop around the best YOLO box whose class matches ``target``.
+    """Crop + instance mask around the best YOLO box for ``target``.
 
     ``target`` can be a COCO class name (``"cell phone"``, ``"cup"``,
-    ``"keyboard"``) or an integer id.  This is the simplest form of
-    region steering: HGGD then only sees the chosen object, not the
-    keyboard / cables / person next to it.
+    ``"keyboard"``) or an integer id.  Returning the instance mask lets
+    the caller suppress the heat-map outside the object, which is what
+    makes a multi-object desk behave like the "single object" case.
     """
     if res is None or res.boxes is None or not len(res.boxes):
-        return None
+        return None, None
     h, w = shape
     names = res.names
     cands = []
-    for cid, conf, box in zip(res.boxes.cls.int().cpu().tolist(),
-                              res.boxes.conf.cpu().tolist(),
-                              res.boxes.xyxy.cpu().tolist()):
+    for idx, (cid, conf, box) in enumerate(zip(
+            res.boxes.cls.int().cpu().tolist(),
+            res.boxes.conf.cpu().tolist(),
+            res.boxes.xyxy.cpu().tolist())):
         name = names[int(cid)]
         hit = (int(target) == int(cid)) if str(target).isdigit() else \
             (str(target).lower() in name.lower())
         if not hit:
             continue
         x0, y0, x1, y1 = box
-        cands.append((float(conf), (x1 - x0) * (y1 - y0), (x0, y0, x1, y1), name))
+        cands.append((float(conf), (x1 - x0) * (y1 - y0),
+                      (x0, y0, x1, y1), name, idx))
     if not cands:
         print(f"warning: YOLO found no target '{target}', keeping --roi")
-        return None
-    conf, _area, box, name = max(cands, key=lambda c: (c[0], c[1]))
+        return None, None
+    conf, _area, box, name, idx = max(cands, key=lambda c: (c[0], c[1]))
     x0, y0, x1, y1 = box
     bw, bh = x1 - x0, y1 - y0
     px, py = max(20.0, bw * pad), max(20.0, bh * pad)
     x0, x1 = max(0, int(x0 - px)), min(w, int(x1 + px))
     y0, y1 = max(0, int(y0 - py)), min(h, int(y1 + py))
     if x1 - x0 < 48 or y1 - y0 < 48:
-        return None
-    print(f"target '{name}' conf {conf:.2f} -> ROI {(x0, y0, x1, y1)}")
-    return x0, y0, x1, y1
+        return None, None
+
+    mask = None
+    if res.masks is not None:
+        m = res.masks.data[idx].cpu().numpy()
+        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+        m = (m > 0.5).astype(np.uint8)
+        m = cv2.dilate(m, np.ones((9, 9), np.uint8), iterations=1)
+        mask = m.astype(bool)
+    print(f"target '{name}' conf {conf:.2f} -> ROI {(x0, y0, x1, y1)}"
+          + (" + instance mask" if mask is not None else ""))
+    return (x0, y0, x1, y1), mask
 
 
 def parse_roi(text, width, height):
@@ -324,6 +340,10 @@ def main():
     ap.add_argument("--target", default=None,
                     help="YOLO class name/id to steer the ROI, e.g. "
                          "'cell phone', 'cup', 'keyboard'")
+    ap.add_argument("--mask", default=None,
+                    help="binary mask PNG (white = allowed region). Use this "
+                         "for objects YOLO cannot name (custom detector / SAM / "
+                         "colour threshold). The ROI is the mask bounding box.")
     ap.add_argument("--exclude-person", dest="exclude_person",
                     action="store_true", default=True,
                     help="remove YOLO person pixels from the heat-map (default)")
@@ -387,6 +407,7 @@ def main():
     print(f"model depth scale x{scale:.2f} (so median -> {med*scale:.0f} mm)")
 
     person_mask = None
+    target_mask = None
     yolo_res = None
     if args.exclude_person or args.target:
         t0 = time.time()
@@ -398,9 +419,41 @@ def main():
         if person_mask is not None:
             print(f"person mask: {person_mask.mean()*100:.1f}% of frame")
     if args.target:
-        target_roi = target_roi_from(yolo_res, args.target, lr.shape[:2])
+        target_roi, target_mask = target_roi_from(
+            yolo_res, args.target, lr.shape[:2])
         if target_roi is not None:
             roi = target_roi
+
+    # suppression mask: zero the heat-map outside the chosen target, and
+    # always remove the operator.  This makes a cluttered desk behave like
+    # the "single object on a blank table" case HGGD was trained for.
+    suppress = person_mask
+    outline = person_mask
+    mask_label = "person excluded" if person_mask is not None else None
+    if target_mask is not None:
+        suppress = ~target_mask
+        if person_mask is not None:
+            suppress = suppress | person_mask
+        outline = target_mask
+        mask_label = f"target: {args.target}"
+    if args.mask:
+        m = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
+        if m is None:
+            raise SystemExit(f"cannot read --mask {args.mask}")
+        m = cv2.resize(m, (lr.shape[1], lr.shape[0]),
+                       interpolation=cv2.INTER_NEAREST) > 127
+        if not m.any():
+            raise SystemExit(f"--mask {args.mask} is empty")
+        suppress = ~m
+        if person_mask is not None:
+            suppress = suppress | person_mask
+        outline = m
+        mask_label = "custom mask"
+        ys, xs = np.nonzero(m)
+        pad = 12
+        roi = (max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad),
+               min(lr.shape[1], int(xs.max()) + pad + 1),
+               min(lr.shape[0], int(ys.max()) + pad + 1))
     print(f"ROI {roi}  ({roi[2]-roi[0]}x{roi[3]-roi[1]})")
 
     model = HGGD(args.checkpoint, device=args.device)
@@ -409,7 +462,7 @@ def main():
                     depth_scale=scale, center_num=args.center_num,
                     topk=args.topk, max_width_m=args.max_width,
                     z_min_mm=args.z_min, z_max_mm=args.z_max, roi=roi,
-                    ball_scale=args.ball_scale, mask=person_mask)
+                    ball_scale=args.ball_scale, mask=suppress)
     st = res["stats"]
     print(f"HGGD: {time.time()-t0:.2f} s  2D={len(res['grasps2d'])}  "
           f"6D={len(res['grasps6d'])}")
@@ -423,7 +476,8 @@ def main():
     cv2.imwrite(os.path.join(args.out, "01_left_depth.jpg"),
                 np.hstack([lr, depth_color(depth)]))
 
-    heat_img = draw_heatmap(lr, res["loc_map"], roi, person_mask)
+    heat_img = draw_heatmap(lr, res["loc_map"], roi, suppress=suppress,
+                            outline=outline, label=mask_label)
     cv2.rectangle(heat_img, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1),
                   (0, 255, 255), 1)
     cv2.imwrite(os.path.join(args.out, "02_heatmap.jpg"), heat_img)
