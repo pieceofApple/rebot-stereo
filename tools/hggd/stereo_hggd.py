@@ -521,7 +521,7 @@ def mask_thickness_m(mask, z_mm, K):
     return 2.0 * float(dist.max()) * (z_mm / 1000.0) / float(K[0, 0])
 
 
-def geometric_grasp(fp, max_width, min_width):
+def geometric_grasp(fp, max_width, min_width, width_bias=0.0):
     """Build a top-down 2.5D grasp from a footprint.
 
     Closing axis = short side of the footprint, approach = camera +z,
@@ -536,7 +536,11 @@ def geometric_grasp(fp, max_width, min_width):
     y_axis = np.array([math.cos(a), math.sin(a), 0.0], np.float32)
     z_axis = np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
     R = np.stack([x_axis, y_axis, z_axis], axis=1)
-    grasp_w = min(max_width, width * 1.06 + 0.004)
+    # ``width`` follows the HGGD convention: finger distance at contact
+    # (the object width), not a pre-open.  The gripper driver should open
+    # wider before approaching and close with its force/current limit.
+    # ``width_bias`` can compensate a systematic mask-boundary offset.
+    grasp_w = min(max_width, max(min_width, width + float(width_bias)))
     return dict(
         translation=[float(fp["center"][0]), float(fp["center"][1]),
                      float(fp["z_mm"]) / 1000.0],
@@ -667,6 +671,9 @@ def main():
     ap.add_argument("--no-fallback-2d", dest="fallback_2d",
                     action="store_false", default=True,
                     help="disable the geometric top-down grasp fallback")
+    ap.add_argument("--width-bias", type=float, default=0.0,
+                    help="subtract/add this to the geometric grasp width (m); "
+                         "e.g. -0.002 compensates the mask-boundary offset")
     ap.add_argument("--mask", default=None,
                     help="binary mask PNG (white = allowed region). Use this "
                          "for objects YOLO cannot name (custom detector / SAM / "
@@ -933,7 +940,8 @@ def main():
                                   best["grasps6d"][0]["score"]):
                 best = r
             if args.fallback_2d and fp is not None:
-                gg = geometric_grasp(fp, args.max_width, args.min_width)
+                gg = geometric_grasp(fp, args.max_width, args.min_width,
+                                     width_bias=args.width_bias)
                 if gg is not None:
                     gg["segment"] = idx
                     gg["roi"] = list(bbox)
