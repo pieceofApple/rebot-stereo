@@ -444,7 +444,7 @@ cv2.minAreaRect → 短边/长边/中心/角度
 | 逆解 / 轨迹规划 | 官方驱动 `MoveToPose` 内部做 IK + 轨迹；复杂避障仍需 MoveIt |
 | CAN 驱动 B601-DM | 已接官方 `reBotArmController_ROS2` + `reBotArm_control_py`（Docker `rebotarm-ros2:jazzy`） |
 | 夹爪控制 | `grasp_executor` 调 `/rebotarm/gripper/command`；宽度映射仍是线性近似 |
-| 抓取闭环 / 失败重试 | 抬升后没有复检；CLOSE 的 `stalled/reached_goal` 已记录 |
+| 抓取闭环 / 失败重试 | 抬升后已用 `/rebotarm/gripper/state` 做在位/掉件判断；还没有自动重抓 |
 | 力 / 电流检测 | 驱动回报 `effort`；`max_effort` 目前只用于 stall 判定，不是力限 |
 
 B601-DM 约束：

@@ -32,6 +32,7 @@ from std_srvs.srv import Trigger
 
 try:
     from rebotarm_msgs.action import MoveToPose
+    from rebotarm_msgs.msg import JointMotorState
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("rebotarm_msgs is not built in this workspace: %s" % exc)
 
@@ -83,7 +84,25 @@ class FakeArm(Node):
         self.execute_client = self.create_client(
             Trigger, "/rebot_stereo_grasp/execute", callback_group=self.group
         )
+        self.gripper_state_pub = self.create_publisher(
+            JointMotorState, "/rebotarm/gripper/state", 10
+        )
+        self._gripper_pos = -5.0
+        self._gripper_torque = 0.0
+        self.create_timer(0.05, self._publish_state,
+                          callback_group=self.group)
         self.publish_grasp()
+
+    def _publish_state(self):
+        msg = JointMotorState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "base_link"
+        msg.joint_name = "gripper"
+        msg.position = float(self._gripper_pos)
+        msg.velocity = 0.0
+        msg.torque = float(self._gripper_torque)
+        msg.status_code = 0
+        self.gripper_state_pub.publish(msg)
 
     def publish_grasp(self):
         R = _top_down_rotation()
@@ -130,6 +149,8 @@ class FakeArm(Node):
         result.effort = 0.75 if closing else 0.05
         result.stalled = closing
         result.reached_goal = not closing
+        self._gripper_pos = result.position
+        self._gripper_torque = result.effort
         self.get_logger().info(
             "[FAKE-ARM] gripper #%d pos=%.3f effort=%.2f stalled=%s"
             % (len(self.grippers), cmd.position, cmd.max_effort, closing)

@@ -141,6 +141,10 @@ p_lift = p_end   + lift_axis  * lift_clearance
 `finger_offset`、`pre_grasp_clearance`、`lift_clearance` 都需要按实际夹爪
 几何和桌面高度微调，先看 `[EXEC][POSE]` 日志和 RViz。
 
+执行前还会做一次粗略工作空间检查（`workspace_min` / `workspace_max`，默认
+`[-1,-1,-0.05]..[1,1,1.5]`）；`pre/end/lift` 任一点越界会直接失败并打印
+`[EXEC][PRECHECK]`。这不是碰撞检测，只是拦住明显不合理的位姿。
+
 #### 夹爪宽度映射
 
 HGGD 给的是米制指间距，驱动要的是电机位置。节点用线性映射：
@@ -180,6 +184,19 @@ open_margin   = 0.020
 > 注意：驱动的 `GripperCommand.max_effort` 目前只用于 `stalled` 判定，
 > **不是真正的力矩上限**。实际夹持力由电机的 MIT `kp` 和位置目标决定。
 > 首次接真机请先用小 `max_effort`、空载、低速确认，再抓物体。
+
+#### 抬升后验证
+
+`grasp_executor` 订阅驱动发布的 `/rebotarm/gripper/state`
+（`rebotarm_msgs/msg/JointMotorState`，best-effort）。抬升后等待
+`verify_delay`（默认 0.6 s），读一次实际位置和力矩：
+
+- 如果位置回到闭合目标附近，判定为“可能掉了”，打印
+  `[EXEC][VERIFY] ... object likely lost`；
+- 否则打印 “still holds an object”；
+- 默认只警告，不失败；`fail_on_verify:=true` 可让它直接失败。
+
+没有状态话题（例如假臂测试）时只警告并跳过。
 
 ## 3. 构建
 

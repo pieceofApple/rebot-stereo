@@ -35,8 +35,10 @@ from std_srvs.srv import Trigger
 
 try:  # the executor can still dry-run without the driver messages
     from rebotarm_msgs.action import MoveToPose
+    from rebotarm_msgs.msg import JointMotorState
 except ImportError:  # pragma: no cover - depends on the workspace
     MoveToPose = None
+    JointMotorState = None
 
 from .geometry import (
     make_pose_stamped,
@@ -87,6 +89,10 @@ class GraspExecutor(Node):
         self.declare_parameter("rotation_signs", [1.0, 1.0, 1.0])
         self.declare_parameter("min_grasp_width", 0.005)
         self.declare_parameter("max_grasp_width", 0.090)
+        # Coarse workspace guard in base_link. Keep it generous; it only
+        # rejects obviously bad poses (e.g. below the table or behind the arm).
+        self.declare_parameter("workspace_min", [-1.0, -1.0, -0.05])
+        self.declare_parameter("workspace_max", [1.0, 1.0, 1.5])
 
         # motion
         self.declare_parameter("move_duration", 4.0)
@@ -105,11 +111,23 @@ class GraspExecutor(Node):
         self.declare_parameter("gripper_max_effort", 1.0)
         self.declare_parameter("gripper_timeout", 6.0)
         self.declare_parameter("fail_on_empty_close", False)
+        self.declare_parameter("gripper_state_topic", "/rebotarm/gripper/state")
+        self.declare_parameter("verify_delay", 0.6)
+        self.declare_parameter("verify_position_epsilon", 0.10)
+        self.declare_parameter("fail_on_verify", False)
+
+        self._gripper_state = None
+        self._gripper_state_time = 0.0
 
         qos = QoSProfile(
             depth=10,
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.RELIABLE,
+        )
+        sensor_qos = QoSProfile(
+            depth=10,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
         )
         self.create_subscription(
             PoseStamped, self._p("target_topic"), self._on_pose, qos,
@@ -119,6 +137,11 @@ class GraspExecutor(Node):
             Float32, self._p("width_topic"), self._on_width, qos,
             callback_group=self._cb,
         )
+        if JointMotorState is not None:
+            self.create_subscription(
+                JointMotorState, self._p("gripper_state_topic"),
+                self._on_gripper_state, sensor_qos, callback_group=self._cb,
+            )
 
         self._status_pub = self.create_publisher(
             String, "/rebot_stereo_grasp/executor_status", 10
@@ -190,6 +213,10 @@ class GraspExecutor(Node):
 
     def _on_width(self, msg: Float32) -> None:
         self._width = float(msg.data)
+
+    def _on_gripper_state(self, msg) -> None:
+        self._gripper_state = msg
+        self._gripper_state_time = time.monotonic()
 
     # ------------------------------------------------------------------ #
     def _wait_future(self, future, timeout: float, label: str):
@@ -394,6 +421,39 @@ class GraspExecutor(Node):
         self._grasp_pub.publish(make_pose_stamped(frames["end"], frame, stamp))
         self._lift_pub.publish(make_pose_stamped(frames["lift"], frame, stamp))
 
+    def _verify_after_lift(self, commanded_close: float) -> None:
+        delay = max(0.0, float(self._p("verify_delay")))
+        self._log("VERIFY", "waiting %.0f ms after lift" % (delay * 1000.0))
+        time.sleep(delay)
+        if self._gripper_state is None:
+            self._warn(
+                "VERIFY",
+                "no gripper state on %s; skipped post-lift check"
+                % self._p("gripper_state_topic"),
+            )
+            return
+        age = time.monotonic() - self._gripper_state_time
+        pos = float(self._gripper_state.position)
+        torque = float(self._gripper_state.torque)
+        self._log(
+            "VERIFY",
+            "post-lift position=%.3f rad torque=%.3f age=%.2fs"
+            % (pos, torque, age),
+        )
+        epsilon = float(self._p("verify_position_epsilon"))
+        empty = abs(pos - commanded_close) < epsilon
+        if empty:
+            text = (
+                "gripper returned to the close target after lift "
+                "(pos=%.3f, target=%.3f, torque=%.3f); object likely lost"
+                % (pos, commanded_close, torque)
+            )
+            if self._p("fail_on_verify"):
+                raise RuntimeError(text)
+            self._warn("VERIFY", text)
+        else:
+            self._log("VERIFY", "gripper still holds an object after lift")
+
     def _run_sequence(self):
         self._log("BEGIN", "dry_run=%s" % self._p("dry_run"))
 
@@ -420,6 +480,21 @@ class GraspExecutor(Node):
         self._publish_debug(frames, self._pose.header.stamp)
         self._log("FRAME", "approach=%s lift_dir=%s"
                   % (_fmt(frames["approach"]), _fmt(frames["lift_dir"])))
+
+        wmin = np.asarray(self._p("workspace_min"), dtype=np.float64).reshape(-1)
+        wmax = np.asarray(self._p("workspace_max"), dtype=np.float64).reshape(-1)
+        if wmin.size != 3 or wmax.size != 3:
+            raise RuntimeError("workspace_min/max must have three entries")
+        self._log("PRECHECK", "workspace min=%s max=%s"
+                  % (_fmt(wmin), _fmt(wmax)))
+        for name in ("pre", "end", "lift"):
+            p = frames[name][:3, 3]
+            if np.any(p < wmin) or np.any(p > wmax):
+                raise RuntimeError(
+                    "%s pose %s outside workspace %s..%s"
+                    % (name, _fmt(p), _fmt(wmin), _fmt(wmax))
+                )
+            self._log("PRECHECK", "%s inside workspace: %s" % (name, _fmt(p)))
         for name in ("grasp", "pre", "end", "lift"):
             T = frames[name]
             qx, qy, qz, qw = matrix_to_quat(T[:3, :3])
@@ -494,6 +569,8 @@ class GraspExecutor(Node):
         self._send_move(
             frames["lift"], float(self._p("lift_duration")), "LIFT"
         )
+        if not self._p("dry_run"):
+            self._verify_after_lift(close_pos)
 
         self._log("DONE", "sequence complete")
         return True, "grasp sequence complete"
