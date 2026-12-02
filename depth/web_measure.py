@@ -118,13 +118,81 @@ class YoloSeg:
             cv2.setNumThreads(self._cv_threads)
 
 
+class FastSeg:
+    """Class-agnostic FastSAM wrapper with the same interface as YoloSeg.
+
+    FastSAM segments "everything" with no class labels, so the measurement
+    UI can list objects that YOLO (COCO 80) has never seen.
+    """
+
+    def __init__(self, path, conf=0.4, imgsz=640, device="cpu", every=6):
+        self.ok = False
+        self.conf = float(conf)
+        self.imgsz = int(imgsz)
+        self.device = device
+        self.every = max(1, int(every))
+        self._cv_threads = max(1, cv2.getNumThreads())
+        if not path or not os.path.exists(path):
+            print("[web] FastSAM 权重不存在: %s" % path, flush=True)
+            return
+        try:
+            import torch
+            torch.set_num_threads(min(4, os.cpu_count() or 4))
+            from ultralytics import FastSAM
+            self.model = FastSAM(path)
+            self.ok = True
+            print("[web] FastSAM ready: %s (%s)" % (path, self.device),
+                  flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("[web] FastSAM 未启用: %s" % exc, flush=True)
+        finally:
+            cv2.setNumThreads(self._cv_threads)
+
+    def infer(self, bgr):
+        if not self.ok:
+            return []
+        try:
+            res = self.model.predict(
+                bgr, imgsz=self.imgsz, conf=self.conf, retina_masks=True,
+                device=self.device, verbose=False)[0]
+            if res.masks is None:
+                return []
+            masks = res.masks.data.cpu().numpy()
+            polys = res.masks.xy
+            out = []
+            h, w = bgr.shape[:2]
+            for i, box in enumerate(res.boxes):
+                mask = masks[i] > 0.5
+                if mask.shape != (h, w):
+                    mask = cv2.resize(mask.astype(np.uint8), (w, h),
+                                      interpolation=cv2.INTER_NEAREST) > 0
+                poly = None
+                if i < len(polys) and len(polys[i]) >= 3:
+                    poly = np.asarray(polys[i], np.float32)
+                out.append({
+                    "name": "object %d" % (i + 1),
+                    "conf": float(box.conf),
+                    "bbox": [float(v) for v in box.xyxy[0].tolist()],
+                    "mask": mask,
+                    "poly": poly,
+                })
+            return out
+        finally:
+            cv2.setNumThreads(self._cv_threads)
+
+
 class MeasureServer:
     def __init__(self, port=8080, yolo_path="", conf=0.35, imgsz=640,
                  device="cpu", yolo_every=4, overlay=True,
-                 depth_min=200.0, depth_max=3000.0):
+                 depth_min=200.0, depth_max=3000.0, segmenter="yolo"):
         self.port = int(port)
         self.html = _load_html()
-        self.yolo = YoloSeg(yolo_path, conf, imgsz, device, yolo_every)
+        if segmenter == "fastsam":
+            self.yolo = FastSeg(yolo_path, conf, imgsz, device, yolo_every)
+        elif segmenter == "none":
+            self.yolo = YoloSeg("", conf, imgsz, device, yolo_every)
+        else:
+            self.yolo = YoloSeg(yolo_path, conf, imgsz, device, yolo_every)
         self._overlay = bool(overlay)
         self._depth_min = float(depth_min)
         self._depth_max = max(float(depth_max), self._depth_min + 1.0)

@@ -119,6 +119,140 @@ def robust_affine(mono, disp, valid, max_samples=20000):
     return float(a), float(b)
 
 
+def _weighted_median(x, w):
+    x = np.asarray(x, dtype=np.float64)
+    w = np.asarray(w, dtype=np.float64)
+    order = np.argsort(x)
+    x, w = x[order], w[order]
+    c = np.cumsum(w)
+    if c.size == 0 or c[-1] <= 0:
+        return float(np.median(x)) if x.size else 0.0
+    return float(x[int(np.searchsorted(c, 0.5 * c[-1]))])
+
+
+def _pava(y, w):
+    """Pool-adjacent-violators: monotone non-decreasing fit of y."""
+    y = np.asarray(y, dtype=np.float64)
+    w = np.asarray(w, dtype=np.float64)
+    n = len(y)
+    if n == 0:
+        return y
+    level = np.empty(n)
+    weight = np.empty(n)
+    start = np.empty(n, dtype=np.int64)
+    top = -1
+    for i in range(n):
+        top += 1
+        level[top] = y[i]
+        weight[top] = w[i]
+        start[top] = i
+        while top > 0 and level[top - 1] > level[top]:
+            nw = weight[top - 1] + weight[top]
+            level[top - 1] = (level[top - 1] * weight[top - 1]
+                              + level[top] * weight[top]) / nw
+            weight[top - 1] = nw
+            top -= 1
+    out = np.empty(n)
+    for i in range(top + 1):
+        end = start[i + 1] if i < top else n
+        out[start[i]:end] = level[i]
+    return out
+
+
+def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
+                       z_min_mm=150.0, z_max_mm=1000.0, mode="monotone",
+                       n_bins=32, min_bin=40, near_weight=True):
+    """Fit mono relative depth -> stereo disparity, restricted to the workspace.
+
+    Problems this solves at close range:
+      * the old global fit was dominated by far background points, so the
+        near object/patch was pushed past ``nd-1`` and 44% of the map was
+        a flat saturation plateau;
+      * a plain linear fit cannot represent the near/far nonlinearity.
+
+    ``mode='monotone'`` bins the valid points by mono value, takes the
+    weighted median disparity in each bin, enforces monotonicity with PAVA
+    and interpolates.  Near points get a larger weight so the tabletop
+    region, not the far background, anchors the scale.
+    """
+    z = np.zeros_like(disp, dtype=np.float32)
+    k = disp > 0
+    z[k] = fx * baseline_mm / disp[k]
+    fit = valid & (disp > 0) & (z >= z_min_mm) & (z <= z_max_mm)
+    if roi is not None:
+        x0, y0, x1, y1 = [int(v) for v in roi]
+        roi_mask = np.zeros_like(fit)
+        roi_mask[max(0, y0):y1, max(0, x0):x1] = True
+        fit &= roi_mask
+
+    x = mono[fit].reshape(-1)
+    y = disp[fit].reshape(-1)
+    zz = z[fit].reshape(-1)
+    stats = dict(mode=mode, n_fit=int(fit.sum()), n_valid=int(valid.sum()),
+                 z_min_mm=float(z_min_mm), z_max_mm=float(z_max_mm),
+                 a=1.0, b=0.0, saturation=0.0, z_median_mm=0.0)
+    if x.size < 100:
+        a, b = robust_affine(mono, disp, valid)
+        pred = a * mono + b
+    else:
+        w = np.ones_like(x)
+        if near_weight:
+            # 1.0 for the nearest depth, 0.1 for z_max
+            w = 1.0 - 0.9 * np.clip(
+                (zz - z_min_mm) / max(z_max_mm - z_min_mm, 1.0), 0, 1)
+        if mode == "monotone":
+            qs = np.unique(np.quantile(x, np.linspace(0, 1, n_bins + 1)))
+            cx, cy, cw = [], [], []
+            for i in range(len(qs) - 1):
+                right_open = i < len(qs) - 2
+                sel = ((x >= qs[i]) & (x < qs[i + 1]) if right_open
+                       else (x >= qs[i]) & (x <= qs[i + 1]))
+                if int(sel.sum()) < min_bin:
+                    continue
+                cx.append(_weighted_median(x[sel], w[sel]))
+                cy.append(_weighted_median(y[sel], w[sel]))
+                cw.append(float(sel.sum()))
+            if len(cx) >= 3:
+                cx = np.array(cx)
+                cy = np.array(cy)
+                cw = np.array(cw)
+                order = np.argsort(cx)
+                cx, cy, cw = cx[order], cy[order], cw[order]
+                keep = np.concatenate([[True], np.diff(cx) > 1e-6])
+                cx, cy, cw = cx[keep], cy[keep], cw[keep]
+                cy = _pava(cy, cw)
+                pred = np.interp(mono, cx, cy)
+                a, b = (np.polyfit(cx, cy, 1) if len(cx) >= 2
+                        else (1.0, 0.0))
+            else:
+                a, b = robust_affine(mono, disp, valid)
+                pred = a * mono + b
+        else:
+            a, b = np.polyfit(x, y, 1, w=w)
+            for _ in range(3):
+                r = y - (a * x + b)
+                med = float(np.median(r))
+                mad = float(np.median(np.abs(r - med))) + 1e-6
+                keep = np.abs(r - med) < 3.0 * 1.4826 * mad
+                if int(keep.sum()) < 50:
+                    break
+                a, b = np.polyfit(x[keep], y[keep], 1, w=w[keep])
+            pred = a * mono + b
+            # soft guard: compress the curve if it would clip at nd-1
+            p999 = float(np.percentile(pred, 99.5))
+            if p999 > nd - 1:
+                s = (nd - 1) / p999
+                a, b, pred = a * s, b * s, pred * s
+
+    pred = np.clip(pred, 0, nd - 1).astype(np.float32)
+    stats.update(a=float(a), b=float(b),
+                 saturation=float(np.mean(pred >= nd - 1)))
+    zm = pred > 0
+    if zm.any():
+        stats["z_median_mm"] = float(np.median(fx * baseline_mm / pred[zm]))
+    return pred, stats
+
+
 def build_disparity(lr, rr, nd):
     """左目 SGBM + LR 一致性 + speckle/median。
 
@@ -218,14 +352,16 @@ def capture_frame(cap, frames=1):
 
 
 def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
-                 m_prior=None):
+                 m_prior=None, fit_roi=None, fit_mode="linear",
+                 fit_z_min=150.0, fit_z_max=1000.0, fit_near_weight=False,
+                 min_depth_mm=150.0):
     left = cv2.resize(left0, (work_w, work_h), interpolation=cv2.INTER_AREA)
     right = cv2.resize(right0, (work_w, work_h), interpolation=cv2.INTER_AREA)
     if rect is None:
         rect = cc.build_rectification(work_w, work_h)
     lr = cv2.remap(left, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
     rr = cv2.remap(right, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
-    nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], 180.0)))
+    nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], min_depth_mm)))
     d_stereo = build_disparity(lr, rr, nd)
 
     if m_prior is None:
@@ -236,15 +372,31 @@ def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
         m = m_prior
         t_mono = 0.0
     valid = d_stereo > 0
-    a, b = robust_affine(m, d_stereo, valid)
-    d_mono = np.clip(a * m + b, 0, nd - 1)
+
+    if fit_mode != "linear" or fit_roi is not None or fit_near_weight:
+        d_mono, fit_stats = fit_mono_disparity(
+            m, d_stereo, valid, nd, rect["focal_px"], rect["baseline_mm"],
+            roi=fit_roi, z_min_mm=fit_z_min, z_max_mm=fit_z_max,
+            mode=fit_mode, near_weight=fit_near_weight)
+        a, b = fit_stats["a"], fit_stats["b"]
+    else:
+        a, b = robust_affine(m, d_stereo, valid)
+        d_mono = np.clip(a * m + b, 0, nd - 1)
+        zm = d_mono > 0
+        fit_stats = dict(
+            mode="linear", n_fit=int(valid.sum()), n_valid=int(valid.sum()),
+            a=float(a), b=float(b), saturation=float(np.mean(d_mono >= nd - 1)),
+            z_median_mm=(float(np.median(rect["focal_px"] * rect["baseline_mm"]
+                                         / d_mono[zm])) if zm.any() else 0.0))
+
     d_fused = np.where(valid, d_stereo, d_mono)
     d_refined = refine_mono(d_mono, d_stereo, valid, nd, sigma=sigma)
 
     return dict(left=lr, right=rr, rect=rect, nd=nd,
                 d_stereo=d_stereo, d_mono=d_mono,
                 d_fused=d_fused, d_refined=d_refined,
-                valid=valid, a=a, b=b, t_mono=t_mono, m=m)
+                valid=valid, a=a, b=b, t_mono=t_mono, m=m,
+                fit_stats=fit_stats)
 
 
 def fit_panel(img, w=PANEL_W, h=PANEL_H):
@@ -322,12 +474,18 @@ def main():
     ap.add_argument("--stream", action="store_true",
                     help="开启 MJPEG 网页实时流（浏览器访问 http://<ip>:<port>/）")
     ap.add_argument("--web", action="store_true",
-                    help="交互测量网页：点击测深度、两点测距、YOLO 分割")
+                    help="交互测量网页：点击测深度、两点测距、类无关分割")
     ap.add_argument("--yolo", default=os.path.join(
         BASE, "..", "yolo", "yolo11n-seg.pt"),
         help="YOLO 分割权重（.pt）；不存在或 ultralytics 缺失时自动禁用")
+    ap.add_argument("--segmenter", default="yolo",
+                    choices=("yolo", "fastsam", "none"),
+                    help="网页分割后端：fastsam = 类无关全分割（未知物体）")
+    ap.add_argument("--fastsam", default=os.path.join(
+        BASE, "..", "yolo", "FastSAM-s.pt"),
+        help="FastSAM 权重路径（--segmenter fastsam）")
     ap.add_argument("--yolo-every", type=int, default=6,
-                    help="每 N 帧跑一次 YOLO（越大越省算力）")
+                    help="每 N 帧跑一次分割（越大越省算力）")
     ap.add_argument("--conf", type=float, default=0.35, help="YOLO 置信度阈值")
     ap.add_argument("--imgsz", type=int, default=640, help="YOLO 输入尺寸")
     ap.add_argument("--device", default="cpu", help="YOLO 设备：cpu 或 0")
@@ -355,6 +513,20 @@ def main():
     ap.add_argument("--sigma", type=float,
                     default=float(os.environ.get("MONO_REFINE_SIGMA", "12.0")),
                     help="refined 双目残差平滑尺度（越大越平滑，只保留低频米制校正）")
+    ap.add_argument("--stereo-min-depth", type=float, default=150.0,
+                    help="最近工作距离（mm）；决定 SGBM 视差范围，"
+                         "0.15 m 需要 960 px 下约 240 个视差")
+    ap.add_argument("--fit-mode", default="monotone",
+                    choices=("linear", "monotone"),
+                    help="mono->disparity 拟合：monotone 按 mono 分桶 + PAVA，"
+                         "近距离不饱和；linear 为旧全图线性拟合")
+    ap.add_argument("--fit-z-min", type=float, default=150.0,
+                    help="只用这个距离内的双目点拟合 mono（mm）")
+    ap.add_argument("--fit-z-max", type=float, default=1000.0,
+                    help="只用这个距离内的双目点拟合 mono（mm）")
+    ap.add_argument("--no-near-weight", dest="near_weight",
+                    action="store_false", default=True,
+                    help="关闭近距离加权")
     ap.add_argument("--model", default=os.environ.get(
         "MONO_MODEL", os.path.join(BASE, "models", "depth_anything_v2_small.onnx")))
     args = ap.parse_args()
@@ -404,10 +576,13 @@ def main():
         if args.web:
             from web_measure import MeasureServer
             server = MeasureServer(
-                port=args.port, yolo_path=args.yolo, conf=args.conf,
-                imgsz=args.imgsz, device=args.device,
+                port=args.port, yolo_path=(
+                    args.fastsam if args.segmenter == "fastsam"
+                    else args.yolo),
+                conf=args.conf, imgsz=args.imgsz, device=args.device,
                 yolo_every=args.yolo_every, overlay=not args.no_masks,
-                depth_min=args.depth_min, depth_max=args.depth_max)
+                depth_min=args.depth_min, depth_max=args.depth_max,
+                segmenter=args.segmenter)
             server.start()
             print("web UI: http://<本机IP>:%d/  (Ctrl+C 退出)" % args.port,
                   flush=True)
@@ -432,7 +607,12 @@ def main():
                          frame_idx % max(1, args.mono_every) != 0)
                 res = process_pair(left0, right0, mono, work_w, work_h, rect,
                                    sigma=args.sigma,
-                                   m_prior=m_cache if reuse else None)
+                                   m_prior=m_cache if reuse else None,
+                                   fit_mode=args.fit_mode,
+                                   fit_z_min=args.fit_z_min,
+                                   fit_z_max=args.fit_z_max,
+                                   fit_near_weight=args.near_weight,
+                                   min_depth_mm=args.stereo_min_depth)
                 m_cache = res["m"]
                 frame_idx += 1
                 fps_n += 1
@@ -493,7 +673,11 @@ def main():
     eye_w, eye_h = left0.shape[1], left0.shape[0]
     work_w = args.width or int(os.environ.get("DEPTH_W", min(eye_w, 960)))
     work_h = int(round(work_w * eye_h / float(eye_w)))
-    res = process_pair(left0, right0, mono, work_w, work_h, sigma=args.sigma)
+    res = process_pair(left0, right0, mono, work_w, work_h, sigma=args.sigma,
+                       fit_mode=args.fit_mode, fit_z_min=args.fit_z_min,
+                       fit_z_max=args.fit_z_max,
+                       fit_near_weight=args.near_weight,
+                       min_depth_mm=args.stereo_min_depth)
     canvas = make_canvas(res)
     if args.show:
         cv2.namedWindow("mono fusion", cv2.WINDOW_NORMAL)

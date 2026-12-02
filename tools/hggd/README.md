@@ -2,7 +2,14 @@
 
 把 `THU-VCLab/HGGD`（RA-L 2023, MIT）跑在真实双目帧上。
 所有测量以**左目相机坐标系**为基准；右目只用于 SGBM 视差。
-深度默认使用 `refined`（mono 骨架 + 双目残差低频校正），而不是裸 SGBM。
+
+两条主路径：
+
+- **深度**：`refined`（单目骨架 + 双目低频残差校正），并在工作距离内做
+  单调 mono→disparity 拟合，避免近距离视差饱和。
+- **目标选择**：`--segment-all`（FastSAM 类无关“全分割”）。
+  不依赖 COCO 类别，因此可以处理从未见过的收纳袋、饼干袋、黑盒等物体。
+  `--target`（YOLO 类别）只保留作调试。
 
 ```text
 stereo pair
@@ -11,16 +18,19 @@ stereo pair
         └─ Depth Anything ┘
              │
              ▼
-   桌面 ROI 裁剪 ──► ResNet-34 + AnchorNet (RGB-D)
-             │        └─► 抓取热力图 + 属性 + 32ch 像素特征
-             ▼
-   2D 解码 (top-k + NMS) ──► 抓取中心 / 角度 / 宽度
+   桌面 ROI ──► FastSAM 全分割 ──► 掩码分组 ──► 每个物体单独跑 HGGD
+             │                                      │
+             ▼                                      ▼
+    ResNet-34 + AnchorNet (RGB-D) ──► 热力图 + 32ch 特征
              │
              ▼
-   3D 提升 (左目内参) ──► 区域聚合 (ball query) ──► PointNet + LocalNet
+    2D 解码 (top-k + NMS) ──► 抓取中心 / 角度 / 宽度
              │
              ▼
-   6-DoF 位姿 (x,y,z,θ,γ,β,width) + 空间 NMS
+    3D 提升 (左目内参) ──► ball query ──► PointNet + LocalNet
+             │
+             ▼
+    6-DoF 位姿 (x,y,z,θ,γ,β,width) + 空间 NMS
 ```
 
 ## 文件
@@ -28,39 +38,39 @@ stereo pair
 | 文件 | 说明 |
 |---|---|
 | `hggd_core.py` | 预处理、2D 解码、点云/区域聚合、6D 解码、NMS |
-| `stereo_hggd.py` | 命令行入口：双目图 / 相机 / 已对齐 RGB-D |
+| `stereo_hggd.py` | 命令行入口：双目图 / 相机 / 已对齐 RGB-D / 全分割 |
 | `export_onnx.py` | 导出融合模型和 4 个拆分子模型 |
 | `convert_rknn.py` | 转 RK3588 `.rknn`（可选 INT8） |
-| `setup.sh` | 下载 40 MB checkpoint |
+| `setup.sh` | 下载 40 MB checkpoint 和 23 MB FastSAM-s |
 | `vendor/hggd_models/` | HGGD 的 4 个网络定义（MIT，原样保留） |
 | `vendor/hggd_checkpoint.pth` | 权重，不提交（`setup.sh` 下载） |
+| `../../yolo/FastSAM-s.pt` | 类无关分割权重，不提交（`setup.sh` 下载） |
 
 ## 快速开始
 
 ```bash
 cd /home/serin/project/rebot-stereo
+bash tools/hggd/setup.sh          # 首次：HGGD + FastSAM 权重
 
 # 1) 相机（默认 /dev/video0，3840x1080 左右拼接）
-#    默认：refined 深度 + B601 桌面 ROI
-python3 tools/hggd/stereo_hggd.py --camera 0 --work 960
+#    refined 深度 + B601 桌面 ROI + 类无关全分割
+python3 tools/hggd/stereo_hggd.py --camera 0 --work 960 --segment-all
 
 # 2) 已有的左右拼接图
-python3 tools/hggd/stereo_hggd.py --image samples/stereo_capture_test.jpg --work 960
+python3 tools/hggd/stereo_hggd.py --image samples/stereo_capture_test.jpg \
+    --work 960 --segment-all
 
 # 3) 已对齐的 RGB + 深度 PNG（例如 Gemini 2 输出）
 python3 tools/hggd/stereo_hggd.py --rgb left.png --depth depth.png
 
-# 指定目标（YOLO 类别；自动裁剪 + 实例掩码，掩码外热力图清零）
-python3 tools/hggd/stereo_hggd.py --camera 0 --target "cell phone"
-
-# 自定义目标掩码（白色=允许区域；适合 YOLO 认不出的物体）
+# 4) 手工/自定义目标掩码（白色=允许区域；适合快速验证）
 python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
 
-# 全画幅（不裁剪；适合调试，不建议直接抓取）
-python3 tools/hggd/stereo_hggd.py --camera 0 --roi 0,0,1,1
-
-# 只用裸 SGBM（会出现空洞；一般只用于对比）
+# 5) 只用裸 SGBM（会出现空洞；一般只用于对比）
 python3 tools/hggd/stereo_hggd.py --camera 0 --depth-source stereo
+
+# 6) 全画幅（不裁剪；适合调试，不建议直接抓取）
+python3 tools/hggd/stereo_hggd.py --camera 0 --roi 0,0,1,1
 ```
 
 `--roi x0,y0,x1,y1` 支持归一化 `0–1` 或像素；默认
@@ -70,32 +80,155 @@ python3 tools/hggd/stereo_hggd.py --camera 0 --depth-source stereo
 
 ```text
 tools/hggd/out/
-├── 01_left_depth.jpg   校正左目 + 深度伪彩
-├── 02_heatmap.jpg      抓取热力图
+├── 01_left_depth.jpg   校正左目 + 深度伪彩（近红 / 远蓝）
+├── 02_heatmap.jpg      抓取热力图（掩码外清零）
 ├── 03_grasps2d.jpg     2D 抓取矩形
 ├── 04_grasps3d.jpg     6-DoF 抓取坐标轴（X 红 / Y 绿 / Z 蓝）
+├── 05_segments.jpg     类无关分割结果（--segment-all）
 ├── grasps.json         相机坐标系下的 6-DoF 位姿（米）
 ├── cloud.ply           点云（可选）
 └── frame_left/right.png  加 --dump-frame 时保存原始帧
 ```
 
+## 深度：refined 的近距离修正（A）
+
+`--depth-source` 三选一：
+
+| 值 | 含义 |
+|---|---|
+| `refined`（默认） | mono 骨架 + 双目残差低频校正，连续、无空洞 |
+| `fused` | 双目有效处用 SGBM，空洞处用 mono |
+| `stereo` | 裸 SGBM，最快，但低纹理/黑色物体有大片空洞 |
+
+旧实现在 0.19 m 桌面上有两个问题：
+
+1. `numDisparities` 只按 180 mm 最小深度算到 192，而 0.19 m 的视差约
+   190 px，物体直接顶到 `nd-1`，深度被压成 **177 mm 平台**；
+2. mono→disparity 用全图线性拟合，被远处背景主导，近处更容易饱和。
+
+现在的做法：
+
+```text
+nd = fx * baseline / min_depth      # --stereo-min-depth 默认 150 mm
+                                   # 960 px 时 nd = 240，支持到 ~141 mm
+fit 只用 150–1000 mm 内的有效双目点（--fit-z-min/--fit-z-max）
+按 mono 值分 32 个 bin，取加权中位数，PAVA 强制单调，再插值
+近处点权重更高（1.0 → 0.1），避免背景拉偏尺度
+```
+
+同一帧（0.19 m 桌面）修正前后：
+
+| 指标 | 修正前 | 修正后 |
+|---|---:|---:|
+| `numDisparities` | 192 | 240 |
+| refined 中位 Z | 177 mm（饱和平台） | **212 mm** |
+| 深度有效像素 | 100% 但被压平 | 100%，`sat=0.0%` |
+| 拟合点数 | 49 770（全图） | 8 711（ROI + 150–1000 mm） |
+
+相关参数：
+
+```bash
+--stereo-min-depth 150   # 最近工作距离；越近 -> nd 越大
+--fit-mode monotone      # 或 linear（旧行为）
+--fit-z-min 150 --fit-z-max 1000
+--fit-roi 0.15,0.20,0.75,1.00   # 默认跟 --roi 一致
+```
+
+> 如果仍然使用 180 mm 的旧视差范围，0.15–0.18 m 的物体会再次饱和。
+> 真机工作距离若稳定在 0.3 m 以上，可把 `--stereo-min-depth` 调大以提速。
+
+## 目标选择：类无关全分割（C）
+
+### 为什么不用 YOLO 类别
+
+`yolo11n-seg.pt` 是 COCO 80 类分割。它只能分割训练过的类别：
+绿色收纳袋、饼干袋、黑色小盒等会直接漏掉。按类别名选目标
+（`--target "cell phone"`）无法满足“抓从未见过的物体”的要求。
+
+### FastSAM 全分割
+
+`--segment-all` 用 FastSAM 做 **类别无关** 的实例分割，不需要知道物体是什么：
+
+```bash
+python3 tools/hggd/stereo_hggd.py --camera 0 --segment-all
+```
+
+流程：
+
+```text
+FastSAM(segment everything) -> N 个 mask
+    -> 只保留桌面 ROI 内、面积 0.2%–55% 的 mask
+    -> 去掉面积 >40% 的大 mask（通常是桌面/背景）
+    -> 用 mask 包含关系合并同一物体的重复/嵌套 mask
+    -> 每个物体单独跑一次 HGGD（--seg-mode per-mask，默认）
+    -> 所有 6D 抓取按 score 合并排序
+```
+
+关键点：
+
+- **不需要类别标签**，也不要求物体出现在 COCO 里；
+- **按 mask 而不是 bbox 抑制热力图**，多物体桌面退化成“单物体”场景；
+- **mask 包含关系分组**：FastSAM 会把一个长条物体拆成几段，或对同一物体
+  输出多个嵌套 mask；包含度 >60% 或 IoU >35% 的会合并。
+  这不会把“颜色相同但相邻”的两个物体误合并；
+- **per-mask 路由**：每个物体有自己的 ROI 和热力图，长物体/紧凑物体都
+  不会被拉成一条超宽 ROI；
+- `--seg-mode union` 可切回单次 union 推理（更快，但多物体 ROI 会变宽）。
+
+常用参数：
+
+```bash
+--fastsam-model yolo/FastSAM-s.pt
+--seg-conf 0.4 --seg-iou 0.9 --seg-imgsz 1024
+--seg-min-area 0.002 --seg-max-area 0.55 --seg-drop-largest 0.40
+--seg-gap / --seg-color        # 兼容旧分组参数，当前按 mask 包含关系分组
+```
+
+`person` 默认仍会被 YOLO 人掩码从热力图中剔除（`--no-exclude-person` 关闭），
+避免把操作员手臂当成抓取目标。FastSAM 只负责“分割”，不负责“识别”。
+
+### 手工掩码
+
+如果上游已有分割结果（颜色阈值、自训练单类 YOLO、SAM2 等），直接用
+`--mask`：
+
+```bash
+python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
+```
+
+白色=允许区域，ROI 自动取掩码外接框。
+
+### 旧接口（调试）
+
+```bash
+python3 tools/hggd/stereo_hggd.py --camera 0 --target "cell phone"
+python3 tools/hggd/stereo_hggd.py --camera 0 --target keyboard
+```
+
+`--target` 按 COCO 类别选实例，仅用于对比/调试；**不要作为未知物体的主路径**。
+
 ## 实测
 
-| 输入 | 深度 | ROI | 2D | 6D | 说明 |
+| 输入 | 深度 | 目标选择 | 2D | 6D | 说明 |
 |---|---|---|---:|---:|---|
-| HGGD 官方 demo RGB-D（0.43–0.49 m） | 官方深度 | 默认 | 25 | 8 | 坐标轴落在牙膏盒、潘婷管上 |
-| 本机桌面帧（键盘/饼干袋/黑盒，~0.36 m） | refined | 默认 | 27 | 12 | 坐标轴落在键盘和黑盒上 |
-| 本机桌面帧 | refined | 全画幅 | 23 | 0 | 23 个宽度全部 >90 mm，被正确过滤 |
-| 本机桌面帧 | 裸 SGBM | 默认 | 31 | 0 | 31 个中心里只有 1 个有深度 |
-| 本机桌面帧（有人的手臂） | refined | 默认 + 人掩码 | 27 | 8 | 手臂被移除，最高分落到左下电缆 |
-| 本机桌面帧（有人的手臂） | refined | `--target "cell phone"` | 27 | 4 | ROI 锁到黑盒，宽度 21–32 mm |
-| 本机桌面帧 | refined | `--target keyboard` | 30 | 11 | 坐标轴落在键盘键帽上 |
-| 鼠标/收纳袋/发射器，~0.19 m | 裸 SGBM | 默认 | 29 | 6 | 19 个中心无深度；抓取落在鼠标/边缘 |
-| 鼠标/收纳袋/发射器，~0.19 m | refined | `--mask pouch.png` | 7 | 4 | 4 个抓取全在收纳袋上，宽度 15–24 mm |
-| 本机天花板帧（~1.38 m） | refined | 默认 | — | 0 | 超出 0.15–1.0 m 工作距离 |
+| HGGD 官方 demo RGB-D（0.43–0.49 m） | 官方 | 默认 ROI | 25 | 8 | 坐标轴落在牙膏盒、潘婷管上 |
+| 本机桌面帧（键盘/饼干袋/黑盒，~0.36 m） | refined | 默认 ROI | 27 | 12 | 坐标轴落在键盘和黑盒上 |
+| 本机桌面帧（有人的手臂） | refined | 默认 + 人掩码 | 27 | 8 | 手臂被移除 |
+| 鼠标/收纳袋/发射器，~0.19 m | 裸 SGBM | 默认 ROI | 29 | 6 | 19 个中心无深度；抓取落在鼠标/边缘 |
+| 鼠标/收纳袋/发射器，~0.19 m | refined | `--mask pouch.png` | 7 | 4 | 收纳袋上 4 个抓取，宽度 15–24 mm |
+| 0.19 m 桌面（发射器 + 长条物体） | refined（旧） | 默认 ROI | 29 | 6 | 177 mm 饱和平台，3D 可信度低 |
+| 0.19 m 桌面（发射器 + 长条物体） | refined（新） | `--segment-all` | 40 | **8** | 13 raw → 2 个物体；Z 188–210 mm，宽度 17–51 mm |
+| 本机天花板帧（~1.38 m） | refined | 默认 ROI | — | 0 | 超出 0.15–1.0 m 工作距离 |
 
-CPU（Ryzen 8845HS）耗时约 **0.25–0.37 s/帧**（含 PointNet/LocalNet）；
-双目 SGBM 960 px 约 **70 ms**，mono 约 **170 ms**。
+CPU（Ryzen 8845HS）耗时：
+
+- 双目 SGBM 960 px：约 **70–90 ms**
+- mono Depth Anything V2 small：约 **165 ms**
+- FastSAM-s 960 px（CPU）：约 **0.4–0.5 s**（首次加载另算）
+- HGGD 2D+6D：约 **0.2–0.3 s/物体**
+
+> 5–10 fps 需要在 RK3588 上把 FastSAM 换成 RKNN/更小输入，或改成
+> “只在场景变化时重跑分割，逐帧只跑 HGGD”。
 
 ### 为什么之前看起来“偏移 / 完全不能用”
 
@@ -106,47 +239,16 @@ CPU（Ryzen 8845HS）耗时约 **0.25–0.37 s/帧**（含 PointNet/LocalNet）�
    物体中心视角训练，画面里没有整张桌子、显示器、人。整幅图送进去后，
    热力图会扑向最近的杂物/手臂，预测宽度 110–260 mm，全部超过 90 mm，
    于是 `03_grasps2d.jpg` 的框看着像“偏到别处去了”。
-3. **3D 姿态有一个真实 bug**：`_rotation_from_2d()` 里把开合/上抬方向
+3. **近距离视差饱和**：0.19 m 的视差接近旧的 `nd=192` 上限，refined 被
+   压成 177 mm 平台；已通过 `--stereo-min-depth` + 单调拟合修正。
+4. **3D 姿态有一个真实 bug**：`_rotation_from_2d()` 里把开合/上抬方向
    写成了 `[x, y, 1]`，正确的应当是 `[x, y, 0]`（官方关键点与抓取中心
    同深度）。这会把夹爪坐标轴拧出图像平面，看起来像 3D 偏移；已修正。
-4. **宽度的米制换算**之前按整幅图算；裁剪 ROI 后必须按 ROI 宽度算，
-   否则宽度会放大 3–4 倍。`run(roi=...)` 已统一处理。
-
-修正后：热力图在 ROI 内落在键盘/黑盒上，6D 宽度 40–89 mm，
-坐标轴与物体重合。
 
 **单物体 vs 多物体**：平面上只有一个物体时，HGGD 没有竞争，结果通常
-可用；桌面上同时有鼠标、收纳袋、发射器时，它会按自己的“可抓性”排序，
-可能选中鼠标而不是你想要的收纳袋。这不是深度/坐标错，而是**目标歧义**。
-解决办法是 `--target`（YOLO 类别 + 实例掩码）或 `--mask`（任意自定义掩码）：
-把掩码外的热力图清零，多物体场景就退化成单物体场景。
-
-## 目标选择（YOLO region steering）
-
-HGGD 只看“哪里像可抓物”，不知道你想抓哪个。桌面上的键盘、电缆、
-人的手臂都可能比目标分高。两种约束方式：
-
-```bash
-# 1) 作用域 ROI：只保留桌面区域（默认已是 B601 桌面）
-python3 tools/hggd/stereo_hggd.py --camera 0 --roi 0.15,0.20,0.75,1.00
-
-# 2) 指定目标：YOLO11n-seg 找到目标 -> ROI + 实例掩码
-#    掩码外的热力图会被清零，多物体场景退化成“单物体”场景
-python3 tools/hggd/stereo_hggd.py --camera 0 --target "cell phone"
-python3 tools/hggd/stereo_hggd.py --camera 0 --target cup
-python3 tools/hggd/stereo_hggd.py --camera 0 --target keyboard
-
-# 3) 自定义掩码：YOLO 认不出的物体（绿色收纳袋、饼干袋、黑盒等）
-#    白色=允许区域；ROI 自动取掩码外接框
-python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
-```
-
-`person` 默认会被 YOLO 掩码从热力图中剔除（`--no-exclude-person` 关闭），
-避免把操作员的手臂当成抓取目标。YOLO 首次加载约 1.5–2 s，
-之后可以复用同一个 `YOLO` 实例做逐帧推理。
-
-实测：绿色收纳袋 YOLO 不识别，用颜色阈值生成 `target_mask.png` 后，
-同一帧从“鼠标/边缘 6 个抓取”变成“收纳袋上 4 个抓取（宽度 15–24 mm）”。
+可用；多物体时它按自己的“可抓性”排序，可能选中鼠标而不是你想要的物体。
+这不是深度/坐标错，而是**目标歧义**。`--segment-all` 给每个物体单独
+跑 HGGD，再由调用方按 score / 宽度 / 可达性选择，避免这种歧义。
 
 ## 坐标与预处理约定（重要）
 
@@ -160,7 +262,8 @@ python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
    `--depth-scale auto` 只缩放**网络输入的深度通道**（中位数拉到 600 mm），
    3D 仍用真实深度，避免尺度错乱。
 4. **夹爪上限**：B601-DM 配置 `finger_open_position=0.045`（90 mm），
-   默认 `--max-width 0.09`；超过的直接丢弃。
+   默认 `--max-width 0.09`；默认 `--min-width 0.010` 过滤按钮/纹理上的
+   无效窄抓取。
 5. 2D NMS 用 `grid_size=8 px` + 角度 30°，6D 用 2 cm 空间 NMS。
 6. **6D 姿态**：开合/上抬关键点与抓取中心同深度，所以它们在相机
    坐标系中的向量 `z=0`；`x_axis=[0,0,1]` 是夹爪接近方向。
@@ -169,12 +272,14 @@ python3 tools/hggd/stereo_hggd.py --camera 0 --mask target_mask.png
 ## 已知限制
 
 - **没有碰撞检测**（原版依赖 `cupoch`，CUDA-only）。上真机前需要补体素碰撞。
-- 2D 候选会聚集在高置信区域；HGGD 会把键盘/大平面/成卷电缆当成可抓物。
-  已加 `--roi` 和 `--target`（YOLO 类别）两级 region steering；
-  但 YOLO 只认 COCO 80 类，饼干袋、黑色小盒等可能识别不到，
-  需要补充自定义目标检测或手工 ROI。
-- `--max-width` / `--z-min` / `--z-max` 是硬过滤，参数不对会得到 0 个 6D 抓取；
-  现在会打印每个阶段丢弃的数量（`no-depth / z-outside / width / few-points / gamma`）。
+- **FastSAM 仍是 2D 分割**：透明物体、极低对比度物体、强反光表面可能漏分；
+  此时可用 `--mask` 手工兜底。
+- **per-mask 会多跑几次 HGGD**：物体多时 CPU 端会明显变慢；RK3588 上建议
+  先分割、再对候选物体逐个推理，或限制 `--topk` / 物体数。
+- **`--target` 是 COCO 类别接口**，不能处理未知物体；保留仅作调试。
+- `--max-width` / `--min-width` / `--z-min` / `--z-max` 是硬过滤，参数不对
+  会得到 0 个 6D 抓取；现在会打印每个阶段丢弃的数量
+  （`no-depth / z-outside / width / few-points / gamma`）。
 - 默认 ROI 是 B601 桌面；换相机/工位时用 `--roi` 重新框定，或 `0,0,1,1` 看全幅。
 - 6D 的 `gamma/beta` 来自 7×7 锚点；极端角（±60°）需要机械臂可达性检查。
 - 权重训练于 GraspNet-1Billion（非商用），且相机 FOV/色彩与训练集不同；
@@ -199,4 +304,5 @@ python tools/hggd/convert_rknn.py --onnx-dir tools/hggd/onnx \
 ## 许可
 
 网络定义来自 [THU-VCLab/HGGD](https://github.com/THU-VCLab/HGGD)（MIT）。
+FastSAM 来自 [ultralytics](https://github.com/ultralytics/ultralytics)（AGPL-3.0）。
 权重训练于 GraspNet-1Billion（非商用）；商用需用自有数据重训。

@@ -70,8 +70,11 @@ def grab(args):
     return split_stereo(last)
 
 
-def stereo_depth(left, right, work_w, source="refined", mono_model=None):
-    """Return (rectified left, depth mm, K, disparity, stereo_ms, mono_ms).
+def stereo_depth(left, right, work_w, source="refined", mono_model=None,
+                 fit_roi=None, fit_mode="monotone",
+                 fit_z_min=150.0, fit_z_max=1000.0, min_depth_mm=150.0):
+    """Return (rectified left, depth mm, K, disparity, stereo_ms, mono_ms,
+    fit_stats).
 
     ``source``:
       - ``stereo``  : raw SGBM only.  Fast, but holes exactly on low-texture
@@ -89,30 +92,44 @@ def stereo_depth(left, right, work_w, source="refined", mono_model=None):
         right_r = cv2.resize(right, (w, h), interpolation=cv2.INTER_AREA)
         lr = cv2.remap(left_r, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
         rr = cv2.remap(right_r, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
-        nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], 180.0)))
+        nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], min_depth_mm)))
         disp = build_disparity(lr, rr, nd)
         t_mono = 0.0
+        fit_stats = None
     else:
         if mono_model is None:
             raise SystemExit("--depth-source %s needs --mono-model" % source)
-        res = process_pair(left, right, mono_model, w, h, rect=rect)
+        res = process_pair(left, right, mono_model, w, h, rect=rect,
+                           fit_roi=fit_roi, fit_mode=fit_mode,
+                           fit_z_min=fit_z_min, fit_z_max=fit_z_max,
+                           fit_near_weight=True, min_depth_mm=min_depth_mm)
         lr, rr, nd = res["left"], res["right"], res["nd"]
         disp = res["d_fused"] if source == "fused" else res["d_refined"]
         t_mono = res["t_mono"]
+        fit_stats = res.get("fit_stats")
     dt = time.time() - t0
     xyz = cv2.reprojectImageTo3D(disp, rect["Q"], handleMissingValues=True)
     z = np.nan_to_num(xyz[..., 2], nan=0.0, posinf=0.0, neginf=0.0)
     z[(z < 100) | (z > 6000)] = 0
     K = rect["P1"][:3, :3].copy()
-    return lr, z.astype(np.float32), K, disp, dt, t_mono
+    return lr, z.astype(np.float32), K, disp, dt, t_mono, fit_stats
 
 
-def depth_color(z):
-    """Near red / far blue, auto-stretched to the current scene."""
-    valid = z[z > 0]
+def depth_color(z, roi=None):
+    """Near red / far blue, auto-stretched to the current scene.
+
+    If ``roi`` is given the stretch is computed inside the tabletop region,
+    otherwise the far background dominates and the workspace becomes one
+    flat colour.
+    """
+    sample = z
+    if roi is not None:
+        x0, y0, x1, y1 = [int(v) for v in roi]
+        sample = z[max(0, y0):y1, max(0, x0):x1]
+    valid = sample[sample > 0]
     if valid.size:
         lo, hi = np.percentile(valid, [2, 98])
-        hi = max(hi, lo + 150.0)
+        hi = max(hi, lo + 40.0)
     else:
         lo, hi = 200.0, 3000.0
     v = np.clip((z - lo) / (hi - lo), 0, 1)
@@ -122,13 +139,21 @@ def depth_color(z):
     return out
 
 
-def draw_rects(img, grasps, roi, iw, ih, limit=12):
+def draw_rects(img, grasps, roi, iw, ih, limit=12, K=None):
     out = img.copy()
-    x0, y0, x1, y1 = roi
-    sx, sy = (x1 - x0) / iw, (y1 - y0) / ih
     for g in grasps[:limit]:
-        cx, cy = x0 + g["r"] * sx, y0 + g["c"] * sy
-        w = g["width_px"] * sx
+        x0, y0, x1, y1 = g.get("roi", roi)
+        sx, sy = (x1 - x0) / iw, (y1 - y0) / ih
+        if "pixel" in g:
+            cx, cy = g["pixel"]
+        else:
+            cx, cy = x0 + g["r"] * sx, y0 + g["c"] * sy
+        if "width_px" in g:
+            w = g["width_px"] * sx
+        elif "width" in g and "depth" in g and K is not None:
+            w = g["width"] * float(K[0, 0]) / max(g["depth"], 1e-6)
+        else:
+            w = 20.0
         h = 20 * sy
         th = g["theta"]
         corners = []
@@ -274,6 +299,150 @@ def target_roi_from(res, target, shape, pad=0.25):
     return (x0, y0, x1, y1), mask
 
 
+_FASTSAM_CACHE = {}
+
+
+def fastsam_predict(rgb, model_path, conf=0.4, iou=0.9, imgsz=1024,
+                    device="cpu"):
+    """Class-agnostic "segment everything" pass (FastSAM).
+
+    FastSAM predicts class-agnostic instance masks; unlike YOLO11n-seg it
+    does not need the object to belong to one of the COCO classes, so it
+    works for unknown objects (pouches, bags, boxes, ...).
+    """
+    try:
+        from ultralytics import FastSAM
+    except ImportError:
+        print("warning: ultralytics not installed, --segment-all disabled")
+        return None
+    if not os.path.exists(model_path):
+        print(f"warning: {model_path} not found, --segment-all disabled")
+        return None
+    net = _FASTSAM_CACHE.get(model_path)
+    if net is None:
+        net = FastSAM(model_path)
+        _FASTSAM_CACHE[model_path] = net
+    return net(rgb, device=device, retina_masks=True, imgsz=int(imgsz),
+               conf=float(conf), iou=float(iou), verbose=False)[0]
+
+
+def segment_all_masks(res, shape, roi, min_area=0.002, max_area=0.55,
+                      drop_largest=None):
+    """Extract ROI-restricted class-agnostic masks from a FastSAM result.
+
+    ``min_area`` / ``max_area`` are fractions of the ROI area.  Large
+    masks are usually the table or the background, so ``drop_largest``
+    (a fraction) drops any mask bigger than that before building the
+    union.  Returns ``(union, masks)``; ``masks`` is a list of bool arrays.
+    """
+    if res is None or getattr(res, "masks", None) is None:
+        return None, []
+    h, w = shape
+    data = res.masks.data.cpu().numpy()
+    if data.ndim == 4:
+        data = data[:, 0]
+    x0, y0, x1, y1 = roi
+    roi_mask = np.zeros((h, w), bool)
+    roi_mask[max(0, y0):y1, max(0, x0):x1] = True
+    roi_area = float(roi_mask.sum())
+    kept = []
+    for raw in data:
+        m = cv2.resize(raw.astype(np.float32), (w, h),
+                       interpolation=cv2.INTER_NEAREST) > 0.5
+        area = float(m.sum())
+        if area <= 0:
+            continue
+        inter = float((m & roi_mask).sum())
+        if inter < 0.5 * area:          # mostly outside the tabletop ROI
+            continue
+        frac = inter / max(roi_area, 1.0)
+        if frac < min_area or frac > max_area:
+            continue
+        kept.append((frac, m))
+    if drop_largest is not None and drop_largest > 0:
+        filtered = [(f, m) for f, m in kept if f <= drop_largest]
+        if filtered:
+            kept = filtered
+    kept.sort(key=lambda p: p[0], reverse=True)
+    masks = [m for _, m in kept]
+    if not masks:
+        return None, []
+    union = np.zeros((h, w), bool)
+    for m in masks:
+        union |= m
+    return union, masks
+
+
+def group_segments(masks, rgb, gap_px=10, color_thresh=30.0):
+    """Merge FastSAM fragments that are the same physical object.
+
+    FastSAM often returns several nested / overlapping masks for one object
+    (top, side, a label, ...).  Two masks are merged when one is mostly
+    contained in the other or when their overlap is large.  Unlike a
+    bbox/colour rule this does *not* merge two touching objects that happen
+    to have the same colour (e.g. a dark transmitter next to a dark pouch).
+    ``rgb`` / ``gap_px`` / ``color_thresh`` are kept for CLI compatibility.
+    """
+    n = len(masks)
+    if n <= 1:
+        return list(masks)
+    areas = [float(m.sum()) for m in masks]
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            inter = float((masks[i] & masks[j]).sum())
+            if inter <= 0:
+                continue
+            small = max(1.0, min(areas[i], areas[j]))
+            union_area = areas[i] + areas[j] - inter
+            containment = inter / small
+            iou = inter / max(1.0, union_area)
+            if containment > 0.60 or iou > 0.35:
+                union(i, j)
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out = []
+    for ids in groups.values():
+        m = np.zeros(masks[0].shape, bool)
+        for i in ids:
+            m |= masks[i]
+        out.append(m)
+    return out
+
+
+def draw_segments(img, masks, labels=None):
+    """Colour overlay for class-agnostic masks (for debugging)."""
+    out = img.copy()
+    rng = np.random.default_rng(7)
+    palette = rng.integers(40, 255, size=(max(1, len(masks)), 3))
+    for i, m in enumerate(masks):
+        color = palette[i % len(palette)].astype(np.uint8)
+        layer = np.zeros_like(out)
+        layer[m] = color
+        out = cv2.addWeighted(out, 1.0, layer, 0.45, 0)
+        if labels and i < len(labels):
+            ys, xs = np.nonzero(m)
+            if xs.size:
+                cv2.putText(out, labels[i], (int(xs.mean()), int(ys.mean())),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                            tuple(int(v) for v in color), 1)
+    return out
+
+
 def parse_roi(text, width, height):
     """x0,y0,x1,y1 -> integer pixel ROI."""
     try:
@@ -313,12 +482,30 @@ def main():
     ap.add_argument("--topk", type=int, default=10)
     ap.add_argument("--max-width", type=float, default=0.09,
                     help="gripper limit (m); B601-DM = 0.09")
+    ap.add_argument("--min-width", type=float, default=0.010,
+                    help="reject grasps narrower than this (m); sub-10 mm "
+                         "grasps are usually buttons / texture")
     ap.add_argument("--depth-scale", default="auto",
                     help="'auto' scales the model depth channel so median=600 mm")
     ap.add_argument("--depth-source", default="refined",
                     choices=("refined", "fused", "stereo"),
                     help="refined = mono + stereo residual (default); "
                          "stereo = raw SGBM (holes on keyboard / transparent objects)")
+    ap.add_argument("--fit-mode", default="monotone",
+                    choices=("linear", "monotone"),
+                    help="mono->disparity fit: 'monotone' bins by mono value "
+                         "and enforces a monotone curve (better close range); "
+                         "'linear' is the old global affine fit")
+    ap.add_argument("--fit-z-min", type=float, default=150.0,
+                    help="only use stereo points at least this close (mm) to fit mono")
+    ap.add_argument("--fit-z-max", type=float, default=1000.0,
+                    help="only use stereo points at most this far (mm) to fit mono")
+    ap.add_argument("--fit-roi", default=None,
+                    help="ROI for the mono fit, e.g. 0.15,0.20,0.75,1.00; "
+                         "defaults to the grasp ROI if --roi is set")
+    ap.add_argument("--stereo-min-depth", type=float, default=150.0,
+                    help="closest depth (mm) the SGBM search range must cover; "
+                         "0.15 m work range needs ~240 disparities at 960 px")
     ap.add_argument("--mono-model",
                     default=os.path.join(ROOT, "depth", "models",
                                          "depth_anything_v2_small.onnx"))
@@ -338,8 +525,34 @@ def main():
                     help="region-aggregation radius = width_m * ball_scale; "
                          "default reproduces HGGD's get_6d_width() convention")
     ap.add_argument("--target", default=None,
-                    help="YOLO class name/id to steer the ROI, e.g. "
-                         "'cell phone', 'cup', 'keyboard'")
+                    help="(legacy / debug) YOLO class name/id to steer the ROI, "
+                         "e.g. 'cell phone'. Uses COCO classes, so it does NOT "
+                         "generalise to unknown objects; prefer --segment-all.")
+    ap.add_argument("--segment-all", dest="segment_all", action="store_true",
+                    help="class-agnostic FastSAM 'segment everything' pass; "
+                         "builds a union mask over the tabletop ROI so HGGD can "
+                         "work on unknown objects without any class labels")
+    ap.add_argument("--fastsam-model",
+                    default=os.path.join(ROOT, "yolo", "FastSAM-s.pt"))
+    ap.add_argument("--seg-conf", type=float, default=0.4)
+    ap.add_argument("--seg-iou", type=float, default=0.9)
+    ap.add_argument("--seg-imgsz", type=int, default=1024)
+    ap.add_argument("--seg-min-area", type=float, default=0.002,
+                    help="drop segment masks smaller than this fraction of the ROI")
+    ap.add_argument("--seg-max-area", type=float, default=0.55,
+                    help="drop segment masks bigger than this fraction of the ROI")
+    ap.add_argument("--seg-drop-largest", type=float, default=0.40,
+                    help="drop masks bigger than this fraction of the ROI "
+                         "(usually the table/background); 0 disables")
+    ap.add_argument("--seg-mode", default="per-mask",
+                    choices=("per-mask", "union"),
+                    help="per-mask runs HGGD on every class-agnostic segment "
+                         "(recovers the single-object behaviour in clutter); "
+                         "union runs it once on the union mask")
+    ap.add_argument("--seg-gap", type=int, default=12,
+                    help="merge touching segment fragments within this many px")
+    ap.add_argument("--seg-color", type=float, default=32.0,
+                    help="max mean-Lab distance for merging adjacent fragments")
     ap.add_argument("--mask", default=None,
                     help="binary mask PNG (white = allowed region). Use this "
                          "for objects YOLO cannot name (custom detector / SAM / "
@@ -375,6 +588,7 @@ def main():
                       [0, args.fy or 927.36688232, args.cy or 349.62133789],
                       [0, 0, 1]], np.float32)
         t_stereo = t_mono = 0.0
+        fit_stats = None
         if args.depth_source != "stereo":
             print("note: --rgb/--depth already supplies depth; "
                   "--depth-source is ignored")
@@ -386,8 +600,16 @@ def main():
         if args.dump_frame:
             cv2.imwrite(os.path.join(args.out, "frame_left.png"), left)
             cv2.imwrite(os.path.join(args.out, "frame_right.png"), right)
-        lr, depth, K, disp, t_stereo, t_mono = stereo_depth(
-            left, right, args.work, args.depth_source, mono)
+        fit_roi = None
+        fit_spec = args.fit_roi or args.roi
+        if fit_spec and args.depth_source != "stereo":
+            fit_roi = parse_roi(fit_spec, args.work,
+                                int(args.work * h0 / max(w0, 1)))
+        lr, depth, K, disp, t_stereo, t_mono, fit_stats = stereo_depth(
+            left, right, args.work, args.depth_source, mono,
+            fit_roi=fit_roi, fit_mode=args.fit_mode,
+            fit_z_min=args.fit_z_min, fit_z_max=args.fit_z_max,
+            min_depth_mm=args.stereo_min_depth)
 
     valid = depth[depth > 0]
     med = float(np.median(valid)) if valid.size else 0.0
@@ -404,11 +626,19 @@ def main():
     print(f"depth source {args.depth_source}: {t_stereo*1000:.0f} ms total"
           + (f" (mono {t_mono*1000:.0f} ms)" if t_mono else "")
           + f" | median {med:.0f} mm, valid {valid.size/depth.size*100:.0f}%")
+    if fit_stats:
+        print(f"mono fit {fit_stats.get('mode')}: "
+              f"a={fit_stats.get('a', 0):.2f} b={fit_stats.get('b', 0):.2f} "
+              f"n={fit_stats.get('n_fit', 0)} "
+              f"z={fit_stats.get('z_median_mm', 0):.0f} mm "
+              f"sat={fit_stats.get('saturation', 0)*100:.1f}%")
     print(f"model depth scale x{scale:.2f} (so median -> {med*scale:.0f} mm)")
 
+    base_roi = roi
     person_mask = None
     target_mask = None
     yolo_res = None
+    seg_count = 0
     if args.exclude_person or args.target:
         t0 = time.time()
         yolo_res = yolo_predict(lr, args.yolo_model, args.yolo_conf)
@@ -419,6 +649,8 @@ def main():
         if person_mask is not None:
             print(f"person mask: {person_mask.mean()*100:.1f}% of frame")
     if args.target:
+        print("warning: --target matches COCO classes only; use --segment-all "
+              "for objects the system has never seen")
         target_roi, target_mask = target_roi_from(
             yolo_res, args.target, lr.shape[:2])
         if target_roi is not None:
@@ -436,6 +668,62 @@ def main():
             suppress = suppress | person_mask
         outline = target_mask
         mask_label = f"target: {args.target}"
+    seg_targets = []
+    if args.segment_all:
+        t0 = time.time()
+        seg_res = fastsam_predict(lr, args.fastsam_model, args.seg_conf,
+                                  args.seg_iou, args.seg_imgsz, args.device)
+        union, seg_masks = segment_all_masks(
+            seg_res, lr.shape[:2], base_roi,
+            min_area=args.seg_min_area, max_area=args.seg_max_area,
+            drop_largest=(None if args.seg_drop_largest <= 0
+                          else args.seg_drop_largest))
+        if union is not None:
+            if person_mask is not None:
+                union = union & ~person_mask
+            if union.any():
+                raw_count = len(seg_masks)
+                seg_masks = group_segments(seg_masks, lr,
+                                           gap_px=args.seg_gap,
+                                           color_thresh=args.seg_color)
+                union = np.zeros_like(union)
+                for m in seg_masks:
+                    if person_mask is not None:
+                        m = m & ~person_mask
+                    union |= m
+                seg_count = len(seg_masks)
+                pad = 12
+                for i, m in enumerate(seg_masks):
+                    if person_mask is not None:
+                        m = m & ~person_mask
+                    ys, xs = np.nonzero(m)
+                    if not xs.size:
+                        continue
+                    bbox = (max(0, int(xs.min()) - pad),
+                            max(0, int(ys.min()) - pad),
+                            min(lr.shape[1], int(xs.max()) + pad + 1),
+                            min(lr.shape[0], int(ys.max()) + pad + 1))
+                    seg_targets.append((m, bbox, i))
+                suppress = ~union
+                outline = union
+                mask_label = f"class-agnostic: {len(seg_masks)} segments"
+                ys, xs = np.nonzero(union)
+                roi = (max(0, int(xs.min()) - pad),
+                       max(0, int(ys.min()) - pad),
+                       min(lr.shape[1], int(xs.max()) + pad + 1),
+                       min(lr.shape[0], int(ys.max()) + pad + 1))
+                seg_img = draw_segments(
+                    lr, seg_masks,
+                    [f"#{i}" for i in range(len(seg_masks))])
+                cv2.imwrite(os.path.join(args.out, "05_segments.jpg"), seg_img)
+                print(f"FastSAM: {time.time()-t0:.2f} s, "
+                      f"{raw_count} raw -> {len(seg_masks)} grouped "
+                      f"class-agnostic objects, "
+                      f"union {union.mean()*100:.1f}% of frame")
+            else:
+                print("warning: FastSAM segments are all outside the ROI")
+        else:
+            print("warning: FastSAM produced no usable segments")
     if args.mask:
         m = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
         if m is None:
@@ -458,12 +746,62 @@ def main():
 
     model = HGGD(args.checkpoint, device=args.device)
     t0 = time.time()
-    res = model.run(lr, depth, K, model_size=(args.input_w, args.input_h),
-                    depth_scale=scale, center_num=args.center_num,
-                    topk=args.topk, max_width_m=args.max_width,
-                    z_min_mm=args.z_min, z_max_mm=args.z_max, roi=roi,
-                    ball_scale=args.ball_scale, mask=suppress)
-    st = res["stats"]
+    if (args.segment_all and args.seg_mode == "per-mask" and seg_targets):
+        all2d, all6d = [], []
+        st = {}
+        best = None
+        for m, bbox, idx in seg_targets:
+            s_suppress = ~m
+            if person_mask is not None:
+                s_suppress = s_suppress | person_mask
+            r = model.run(lr, depth, K,
+                          model_size=(args.input_w, args.input_h),
+                          depth_scale=scale, center_num=args.center_num,
+                          topk=args.topk, max_width_m=args.max_width,
+                          min_width_m=args.min_width,
+                          z_min_mm=args.z_min, z_max_mm=args.z_max,
+                          roi=bbox, ball_scale=args.ball_scale,
+                          mask=s_suppress)
+            for g in r["grasps2d"]:
+                g["segment"] = idx
+                g["roi"] = list(bbox)
+            for g in r["grasps6d"]:
+                g["segment"] = idx
+                g["roi"] = list(bbox)
+            all2d.extend(r["grasps2d"])
+            all6d.extend(r["grasps6d"])
+            for k in ("total2d", "no_depth", "z_range", "width",
+                      "few_points", "gamma"):
+                st[k] = st.get(k, 0) + r["stats"].get(k, 0)
+            if r["grasps6d"] and (best is None or
+                                  r["grasps6d"][0]["score"] >
+                                  best["grasps6d"][0]["score"]):
+                best = r
+        all6d.sort(key=lambda g: g["score"], reverse=True)
+        all6d = all6d[:args.topk]
+        if best is None:
+            # no 6D anywhere: fall back to the union run for the heat-map
+            res = model.run(lr, depth, K,
+                            model_size=(args.input_w, args.input_h),
+                            depth_scale=scale, center_num=args.center_num,
+                            topk=args.topk, max_width_m=args.max_width,
+                            min_width_m=args.min_width,
+                            z_min_mm=args.z_min, z_max_mm=args.z_max,
+                            roi=roi, ball_scale=args.ball_scale, mask=suppress)
+        else:
+            res = dict(grasps2d=all2d, grasps6d=all6d,
+                       loc_map=best["loc_map"], pts=best["pts"],
+                       uv=best["uv"], input=best["input"],
+                       roi=best["roi"], stats=st)
+    else:
+        res = model.run(lr, depth, K,
+                        model_size=(args.input_w, args.input_h),
+                        depth_scale=scale, center_num=args.center_num,
+                        topk=args.topk, max_width_m=args.max_width,
+                        min_width_m=args.min_width,
+                        z_min_mm=args.z_min, z_max_mm=args.z_max, roi=roi,
+                        ball_scale=args.ball_scale, mask=suppress)
+        st = res["stats"]
     print(f"HGGD: {time.time()-t0:.2f} s  2D={len(res['grasps2d'])}  "
           f"6D={len(res['grasps6d'])}")
     print(f"  rejected: no-depth={st.get('no_depth', 0)} "
@@ -474,16 +812,17 @@ def main():
 
     # ---- outputs ----
     cv2.imwrite(os.path.join(args.out, "01_left_depth.jpg"),
-                np.hstack([lr, depth_color(depth)]))
+                np.hstack([lr, depth_color(depth, base_roi)]))
 
-    heat_img = draw_heatmap(lr, res["loc_map"], roi, suppress=suppress,
-                            outline=outline, label=mask_label)
+    heat_img = draw_heatmap(lr, res["loc_map"], res["roi"],
+                            suppress=suppress, outline=outline,
+                            label=mask_label)
     cv2.rectangle(heat_img, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1),
                   (0, 255, 255), 1)
     cv2.imwrite(os.path.join(args.out, "02_heatmap.jpg"), heat_img)
 
-    rect_img = draw_rects(lr, res["grasps2d"], roi,
-                          args.input_w, args.input_h)
+    rect_img = draw_rects(lr, res["grasps6d"] or res["grasps2d"], roi,
+                          args.input_w, args.input_h, K=K)
     cv2.rectangle(rect_img, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1),
                   (0, 255, 255), 1)
     cv2.imwrite(os.path.join(args.out, "03_grasps2d.jpg"), rect_img)
@@ -493,13 +832,18 @@ def main():
     payload = dict(image=args.image, work=args.work,
                    depth_source=args.depth_source,
                    depth_median_mm=med, depth_scale=scale,
+                   depth_fit=fit_stats,
+                   segment_all=bool(args.segment_all),
+                   segments=seg_count,
                    roi=list(roi), grasp2d=len(res["grasps2d"]),
                    person_masked_px=int(person_mask.sum())
                    if person_mask is not None else 0,
                    rejected=res["stats"],
                    grasps=[{k: g[k] for k in
                             ("translation", "rotation", "score", "width",
-                             "theta", "gamma", "beta", "depth", "pixel")}
+                             "theta", "gamma", "beta", "depth", "pixel",
+                             "segment", "roi")
+                             if k in g}
                            for g in res["grasps6d"]])
     with open(os.path.join(args.out, "grasps.json"), "w") as f:
         json.dump(payload, f, indent=2)

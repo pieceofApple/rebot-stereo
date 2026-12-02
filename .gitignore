@@ -16,3 +16,4 @@ tools/hggd/out*/
 tools/hggd/onnx/
 tools/hggd/rknn/
 tools/hggd/calib/
+yolo/FastSAM-s.pt

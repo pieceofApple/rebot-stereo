@@ -214,7 +214,7 @@ class HGGD:
     def decode_6d(self, grasps, feats, pts, uv, depth_mm, K, model_size,
                   topk=10, max_width_m=0.09, min_points=32, group_num=512,
                   z_min_mm=150.0, z_max_mm=1000.0, roi=None, stats=None,
-                  ball_scale=None, rng=None):
+                  ball_scale=None, rng=None, min_width_m=0.005):
         """Decode 6-DoF grasps.
 
         ``depth_mm`` / ``K`` / ``pts`` are in the full-image frame.
@@ -261,7 +261,7 @@ class HGGD:
             # (same construction as RectGrasp.get_6d_width)
             width_m = (g["width_px"] * (crop_w / iw) * (z / 1000.0)
                        / float(K[0, 0]))
-            if width_m > max_width_m or width_m < 0.005:
+            if width_m > max_width_m or width_m < min_width_m:
                 stats["width"] += 1
                 continue
             center = self.lift_pixel(x, y, z, K)
@@ -337,7 +337,7 @@ class HGGD:
     def run(self, rgb_bgr, depth_mm, K, model_size=(320, 160),
             depth_scale=1.0, center_num=64, topk=10, max_width_m=0.09,
             z_min_mm=150.0, z_max_mm=1000.0, roi=None, ball_scale=None,
-            mask=None):
+            mask=None, min_width_m=0.005):
         """Run the whole 2D -> 6D chain.
 
         ``roi = (x0, y0, x1, y1)`` in pixels of ``rgb_bgr`` restricts the
@@ -386,7 +386,8 @@ class HGGD:
                             topk=topk, max_width_m=max_width_m,
                             z_min_mm=z_min_mm, z_max_mm=z_max_mm,
                             roi=(x0, y0, x1, y1), stats=stats,
-                            ball_scale=ball_scale)
+                            ball_scale=ball_scale,
+                            min_width_m=min_width_m)
         return dict(grasps2d=g2, grasps6d=g6, loc_map=loc,
                     pts=pts, uv=uv, input=x, roi=(x0, y0, x1, y1),
                     stats=stats)

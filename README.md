@@ -165,14 +165,16 @@ python3 yolo/main.py --device cpu --width 960
 真实双目帧 → 6-DoF 抓取位姿（左目坐标系）：
 
 ```bash
-python3 tools/hggd/stereo_hggd.py --camera 0 --work 960
+python3 tools/hggd/stereo_hggd.py --camera 0 --work 960 --segment-all
 ```
 
 默认使用 `refined` 连续深度（mono 骨架 + 双目残差校正），
-并把检测限制在 `--roi 0.15,0.20,0.75,1.00` 桌面工作区；
-YOLO 默认剔除 `person`，可用 `--target "cell phone"` / `cup` / `keyboard`
-把 ROI 和实例掩码锁到指定目标；YOLO 认不出的物体用 `--mask target_mask.png`
-提供自定义二值掩码。输出热力图、2D 矩形、3D 坐标轴和 `grasps.json`。
+视差范围按 0.15 m 最近工作距离计算，近距离不再饱和；
+检测限制在 `--roi 0.15,0.20,0.75,1.00` 桌面工作区。
+`--segment-all` 用 FastSAM 做**类无关全分割**，每个物体单独跑 HGGD，
+不依赖 COCO 类别，因此能处理从未见过的收纳袋、饼干袋、黑盒等；
+YOLO 只负责剔除 `person`。也可用 `--mask target_mask.png` 提供自定义
+二值掩码。输出热力图、2D 矩形、3D 坐标轴、分割图和 `grasps.json`。
 工作距离 **0.15–1.0 m**，夹爪宽度上限 90 mm。
 全画幅或裸 SGBM 的对比结果、以及“看起来偏移”的原因见
 [`tools/hggd/README.md`](tools/hggd/README.md)；RK3588 细节见

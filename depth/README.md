@@ -8,7 +8,7 @@
 |---|---|
 | `camera_config.py` | 标定参数、分辨率换算、`stereoRectify` 映射、`Q` |
 | `mono_fusion.py` | 主程序：SGBM + Depth Anything V2 + refined + 网页/推流 |
-| `web_measure.py` | 交互测量服务：点击、两点距离、YOLO、冻结、深度图流 |
+| `web_measure.py` | 交互测量服务：点击、两点距离、YOLO/FastSAM 分割、冻结、深度图流 |
 | `web_ui.html` | 测量页面（上分割、下深度） |
 | `pointcloud_3d.py` | 实时点云 + PLY 导出 |
 | `depth_4views.py` | 四视图（左/右/视差/深度） |
@@ -42,6 +42,8 @@ d_refined= d_mono + smooth(d_stereo - d_mono)
 
 ```bash
 python3 depth/mono_fusion.py --live --web --port 8080
+# 类无关分割（未知物体推荐）
+python3 depth/mono_fusion.py --live --web --port 8080 --segmenter fastsam
 # 或从仓库根目录
 bash scripts/run_web.sh
 ```
@@ -50,13 +52,24 @@ bash scripts/run_web.sh
 
 页面：
 
-- 上：YOLO 分割图（RGB + 掩码）
+- 上：分割图（RGB + 掩码）；`--segmenter fastsam` 为类无关全分割
 - 下：深度图（红=近，蓝=远，黑=无效）
 - 顶部：`全部 / 分割 / 深度`
 - 点击：第 1 次 A，第 2 次 B，自动算三维直线距离
 - 直尺校验：冻结 -> 点两个刻度 -> 输入实际 mm
 - 深度源：`refined` / `stereo`
-- YOLO 列表：点实例把 A 放到分割中心
+- 分割列表：点实例把 A 放到分割中心
+
+分割后端：
+
+| `--segmenter` | 说明 |
+|---|---|
+| `yolo`（默认） | COCO 80 类，只适合已知类别 |
+| `fastsam` | 类无关全分割，可列出从未见过的物体 |
+| `none` | 关闭分割，只测深度 |
+
+FastSAM 权重默认 `yolo/FastSAM-s.pt`，可用 `--fastsam` 指定；
+CPU 端建议 `--yolo-every 6` 以上，避免分割拖慢测量帧率。
 
 ### 实时推流 / 录制
 
