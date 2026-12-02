@@ -42,8 +42,9 @@ rebot-stereo/
 ├── bm_distance/            # BM 测距最小示例
 ├── calibration/            # 采集 + 标定 + 标定结果
 ├── yolo/                   # YOLO11n-seg 实例分割 + XYZ
+├── tools/hggd/             # HGGD：双目 -> 6-DoF 抓取（CPU / RK3588）
 ├── samples/                # 离线测试用双目图
-├── docs/                   # 效果图
+├── docs/                   # 效果图 / 选型与部署分析
 └── scripts/                # 下载模型 / 启动网页
 ```
 
@@ -158,6 +159,19 @@ python3 bm_distance/main.py
 ```bash
 python3 yolo/main.py --device cpu --width 960
 ```
+
+### 抓取检测（HGGD）
+
+真实双目帧 → 6-DoF 抓取位姿（左目坐标系）：
+
+```bash
+python3 tools/hggd/stereo_hggd.py --camera 0 --work 960
+```
+
+输出热力图、2D 矩形、3D 坐标轴和 `grasps.json`。
+工作距离 **0.15–1.0 m**，夹爪宽度上限 90 mm。
+详见 [`tools/hggd/README.md`](tools/hggd/README.md) 和
+[`docs/hggd_rk3588_feasibility.md`](docs/hggd_rk3588_feasibility.md)。
 
 ## 精度与限制
 

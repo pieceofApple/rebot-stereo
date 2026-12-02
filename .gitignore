@@ -10,3 +10,9 @@ output/
 depth/models/*.onnx
 calibration/stereo_capture_*/
 .DS_Store
+# HGGD tools
+tools/hggd/vendor/*.pth
+tools/hggd/out*/
+tools/hggd/onnx/
+tools/hggd/rknn/
+tools/hggd/calib/
