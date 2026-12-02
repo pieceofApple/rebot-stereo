@@ -177,7 +177,9 @@ YOLO 只负责剔除 `person`。也可用 `--mask target_mask.png` 提供自定�
 二值掩码。输出热力图、2D 矩形、3D 坐标轴、分割图和 `grasps.json`。
 工作距离 **0.15–1.0 m**，夹爪宽度上限 90 mm。
 全画幅或裸 SGBM 的对比结果、以及“看起来偏移”的原因见
-[`tools/hggd/README.md`](tools/hggd/README.md)；RK3588 细节见
+[`tools/hggd/README.md`](tools/hggd/README.md)；从双目到抓取位姿的完整
+链路、已做优化和执行段缺口见
+[`docs/pipeline.md`](docs/pipeline.md)；RK3588 细节见
 [`docs/hggd_rk3588_feasibility.md`](docs/hggd_rk3588_feasibility.md)。
 
 ## 精度与限制
@@ -196,8 +198,8 @@ YOLO 只负责剔除 `person`。也可用 `--mask target_mask.png` 提供自定�
 
 - 直尺校验建议在 **0.3–1.0 m** 内做；
 - 1.5 m 以上，单击点的几像素偏差会被放大到几十毫米；
-- 测量/抓取优先用 `stereo` 源；显示“单目补洞”的点不要当精确值；
-- 单目补洞区域没有真实视差，只用于连续显示。
+- 单点精确测量优先用 `stereo` 源（真实视差）；`refined` 适合连续显示和抓取；
+- `refined` 的单目补洞区域没有真实视差，不应当作高精度单点值。
 
 ## 标定
 
