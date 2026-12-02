@@ -169,6 +169,14 @@ input[type=number],input[type=text]{background:#0d1117;color:var(--fg);border:1p
       <div id="segList"><div class="muted">暂无实例</div></div>
       <div class="muted" style="margin-top:6px">点实例 → 把 A 放到分割中心并测深度。</div>
     </div>
+
+    <div class="card">
+      <h2>抓取检测</h2>
+      <div class="btns" style="margin:0 0 8px">
+        <button id="btnGrasp" class="primary">检测抓取</button>
+      </div>
+      <div id="graspInfo" class="muted">检测当前画面中得分最高的 6-DoF 抓取。</div>
+    </div>
   </aside>
 </main>
 <script>
@@ -197,6 +205,54 @@ function fmt(v, d = 1) {
 }
 function scaled(v) { return v * state.scale; }
 function api(path) { return fetch(path, { cache: "no-store" }).then(r => r.json()); }
+
+function renderGrasp(res) {
+  const t = res.top;
+  const tr = t.translation || [0, 0, 0];
+  const mm = (v) => (Number(v) * 1000).toFixed(1);
+  const deg = (v) => (Number(v) * 180 / Math.PI).toFixed(0);
+  $("graspInfo").innerHTML = `
+    <div class="big">${Number(t.score || 0).toFixed(3)}</div>
+    <div class="row"><span class="k">来源 / 物体</span><span class="v mono">${t.source || "-"} / #${t.segment ?? "-"}</span></div>
+    <div class="row"><span class="k">抓取宽度</span><span class="v mono">${mm(t.width)} mm</span></div>
+    <div class="row"><span class="k">深度 Z</span><span class="v mono">${mm(t.depth)} mm</span></div>
+    <div class="row"><span class="k">X / Y</span><span class="v mono">${mm(tr[0])} / ${mm(tr[1])} mm</span></div>
+    <div class="row"><span class="k">像素</span><span class="v mono">(${Math.round(t.pixel[0])}, ${Math.round(t.pixel[1])})</span></div>
+    <div class="row"><span class="k">γ / β</span><span class="v mono">${deg(t.gamma)}° / ${deg(t.beta)}°</span></div>
+    <div class="row"><span class="k">候选 / 耗时</span><span class="v mono">${res.count} / ${res.elapsed_s}s</span></div>`;
+}
+
+async function pollGrasp() {
+  const s = await api("/api/grasp_status");
+  if (s.running) { setTimeout(pollGrasp, 500); return; }
+  $("btnGrasp").disabled = false;
+  if (s.error) {
+    $("graspInfo").innerHTML = `<span class="err">${s.error}</span>`;
+  } else if (!s.result || !s.result.top) {
+    $("graspInfo").textContent = "没有找到可抓取物体（检查深度或分割）。";
+  } else {
+    renderGrasp(s.result);
+  }
+}
+
+async function runGrasp() {
+  const btn = $("btnGrasp");
+  btn.disabled = true;
+  $("graspInfo").innerHTML = '<span class="muted">检测中…（首次加载 HGGD 约 2–4 s）</span>';
+  if (!state.frozen) {
+    await api("/api/freeze?on=1");
+    state.frozen = true;
+    $("btnFreeze").textContent = "恢复画面";
+    $("btnFreeze").classList.add("on");
+  }
+  const r = await api("/api/grasp");
+  if (!r.ok) {
+    $("graspInfo").innerHTML = `<span class="err">${r.error || "启动失败"}</span>`;
+    btn.disabled = false;
+    return;
+  }
+  pollGrasp();
+}
 
 function setViewBox() {
   const [w, h] = state.size;
@@ -416,6 +472,7 @@ $("btnMask").addEventListener("click", async () => {
   await api(`/api/overlay?on=${state.showMask ? 0 : 1}`);
   refreshStatus();
 });
+$("btnGrasp").addEventListener("click", runGrasp);
 
 async function refreshSeg() {
   try {

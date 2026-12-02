@@ -9,7 +9,8 @@
 
   - 点一下画面：测该像素的视差 / 深度 / 左目 XYZ
   - 点两下：测两点三维直线距离（可用直尺读数校验）
-  - 右侧 YOLO 实例列表：点一下把 A 放到分割中心
+  - 右侧实例列表：点一下把 A 放到分割中心
+  - “检测抓取”：冻结当前帧，跑 HGGD，显示最高分 6-DoF 抓取
   - 冻结画面、切换 stereo / refined、显示/隐藏掩码
 
 接口：
@@ -22,11 +23,18 @@
   /api/measure      ?u=&v=&source=stereo|refined
   /api/distance     ?u1=&v1=&u2=&v2=&source=
   /api/seg          实例列表（含中心点深度）
+  /api/grasp        触发抓取检测（后台线程）
+  /api/grasp_status 抓取检测进度 / 最高分抓取
   /api/freeze       ?on=1|0
   /api/overlay      ?on=1|0
 """
 import json
+import math
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -36,6 +44,8 @@ import cv2
 import numpy as np
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(BASE, ".."))
+GRASP_SCRIPT = os.path.join(ROOT, "tools", "hggd", "stereo_hggd.py")
 COLORS = [
     ((80, 220, 120), "#50dc78"),
     ((255, 180, 60), "#ffb43c"),
@@ -209,10 +219,17 @@ class MeasureServer:
         self._d_refined = None
         self._valid = None
         self._Q = None
+        self._K = None
         self._seg = []
         self._frame_idx = 0
         self._httpd = None
         self._thread = None
+        # grasp detection (runs the HGGD CLI on the frozen frame)
+        self._grasp = None
+        self._grasp_result = None
+        self._grasp_error = None
+        self._grasp_running = False
+        self._grasp_lock = threading.Lock()
 
     # ---------- 状态 ----------
     @property
@@ -227,6 +244,121 @@ class MeasureServer:
     def set_overlay(self, on):
         with self._cond:
             self._overlay = bool(on)
+
+    # ---------- 抓取检测 ----------
+    def _depth_mm(self, disp, q):
+        xyz = cv2.reprojectImageTo3D(disp, q, handleMissingValues=True)
+        z = np.nan_to_num(xyz[..., 2], nan=0.0, posinf=0.0, neginf=0.0)
+        z[(z < 100) | (z > 6000)] = 0
+        return z.astype(np.float32)
+
+    def start_grasp(self):
+        """Run HGGD on the current (preferably frozen) frame in a thread."""
+        with self._grasp_lock:
+            if self._grasp_running:
+                return {"ok": True, "running": True}
+            with self._lock:
+                if self._left is None:
+                    return {"ok": False, "error": "no frame yet"}
+                left = self._left.copy()
+                disp = self._d_refined.copy()
+                q = self._Q.copy()
+                K = self._K.copy() if self._K is not None else None
+                frame_idx = self._frame_idx
+            if K is None:
+                return {"ok": False, "error": "no camera intrinsics yet"}
+            self._grasp_running = True
+            self._grasp_error = None
+            self._grasp_result = None
+            threading.Thread(target=self._run_grasp,
+                             args=(left, disp, q, K, frame_idx),
+                             daemon=True).start()
+        return {"ok": True, "running": True}
+
+    def _run_grasp(self, left, disp, q, K, frame_idx):
+        t0 = time.time()
+        tmp = None
+        try:
+            depth = self._depth_mm(disp, q)
+            tmp = tempfile.mkdtemp(prefix="web_grasp_")
+            rgb_path = os.path.join(tmp, "left.png")
+            depth_path = os.path.join(tmp, "depth.png")
+            out_dir = os.path.join(tmp, "out")
+            cv2.imwrite(rgb_path, left)
+            cv2.imwrite(depth_path,
+                        np.clip(depth, 0, 65535).astype(np.uint16))
+            cmd = [
+                sys.executable, GRASP_SCRIPT,
+                "--rgb", rgb_path, "--depth", depth_path,
+                "--fx", "%.6f" % K[0, 0], "--fy", "%.6f" % K[1, 1],
+                "--cx", "%.6f" % K[0, 2], "--cy", "%.6f" % K[1, 2],
+                "--roi", "0,0,1,1",
+                "--segment-all", "--no-exclude-person",
+                "--out", out_dir,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=180)
+            if proc.returncode != 0:
+                tail = (proc.stderr or proc.stdout or "")[-1500:]
+                raise RuntimeError("grasp process failed:\n" + tail)
+            with open(os.path.join(out_dir, "grasps.json")) as fp:
+                data = json.load(fp)
+            grasps = data.get("grasps") or []
+            top = grasps[0] if grasps else None
+            with self._lock:
+                fresh = self._frozen and self._frame_idx == frame_idx
+            if not fresh:
+                with self._grasp_lock:
+                    self._grasp_error = "frame changed; run again"
+                    self._grasp_running = False
+                return
+            result = {
+                "top": top,
+                "count": len(grasps),
+                "grasps": grasps[:3],
+                "segments": data.get("segments"),
+                "depth_median_mm": data.get("depth_median_mm"),
+                "elapsed_s": round(time.time() - t0, 2),
+            }
+            with self._grasp_lock:
+                self._grasp = top
+                self._grasp_result = result
+                self._grasp_error = None
+                self._grasp_running = False
+            self._refresh_jpeg()
+            print("[web] grasp: %s" % (
+                "none" if top is None else
+                "score %.3f w=%.1fmm Z=%.1fmm" % (
+                    top.get("score", 0), top.get("width", 0) * 1000,
+                    top.get("depth", 0) * 1000)), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            with self._grasp_lock:
+                self._grasp = None
+                self._grasp_result = None
+                self._grasp_error = str(exc)
+                self._grasp_running = False
+            print("[web] grasp failed: %s" % exc, flush=True)
+        finally:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def grasp_status(self):
+        with self._grasp_lock:
+            return {"ok": True, "running": self._grasp_running,
+                    "result": self._grasp_result,
+                    "error": self._grasp_error}
+
+    def _refresh_jpeg(self):
+        with self._cond:
+            if self._left is None:
+                return
+            img = self._annotate(self._left, self._seg)
+            ok, jpg = cv2.imencode(".jpg", img,
+                                    [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if ok:
+                self._jpeg = jpg.tobytes()
+                self._seq += 1
+                self._cond.notify_all()
 
     # ---------- 主循环调用 ----------
     def update(self, left, res, fps=0.0):
@@ -261,7 +393,10 @@ class MeasureServer:
             self._d_refined = dr
             self._valid = valid
             self._Q = q
+            self._K = res["rect"]["P1"][:3, :3].copy()
             self._seg = seg
+            self._grasp = None
+            self._grasp_result = None
             self._fps = float(fps)
             if ok:
                 self._jpeg = jpg.tobytes()
@@ -393,6 +528,54 @@ class MeasureServer:
                 "disparity": float(np.median(d))}
 
     # ---------- 绘制 / 编码 ----------
+    def _draw_grasp(self, img, grasp):
+        if not grasp or self._K is None:
+            return img
+        K = self._K
+        try:
+            x, y, z = [float(v) for v in grasp["translation"]]
+            R = np.asarray(grasp["rotation"], np.float32)
+            width = float(grasp.get("width", 0.0))
+            depth = max(float(grasp.get("depth", z)), 1e-6)
+        except (KeyError, TypeError, ValueError):
+            return img
+        out = img.copy()
+        # 2D rectangle at the grasp pixel
+        u, v = grasp.get("pixel", [0, 0])
+        w_px = width * float(K[0, 0]) / depth
+        h_px = 18.0
+        th = float(grasp.get("theta", 0.0))
+        corners = []
+        for dx, dy in ((-w_px / 2, -h_px / 2), (w_px / 2, -h_px / 2),
+                       (w_px / 2, h_px / 2), (-w_px / 2, h_px / 2)):
+            corners.append((int(u + dx * math.cos(th) - dy * math.sin(th)),
+                            int(v + dx * math.sin(th) + dy * math.cos(th))))
+        cv2.polylines(out, [np.array(corners)], True, (0, 255, 255), 2,
+                      cv2.LINE_AA)
+        cv2.drawMarker(out, (int(u), int(v)), (0, 255, 255),
+                       cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
+        # 3D axes: column 0 = approach (red), 1 = closing (green), 2 = finger (blue)
+        c = np.array([[x, y, z]], np.float32)
+        ends = np.stack([c[0] + 0.03 * R[:, i] for i in range(3)])
+        pts = np.vstack([c, ends])
+        uv = np.stack([pts[:, 0] / np.maximum(pts[:, 2], 1e-6) * K[0, 0] + K[0, 2],
+                       pts[:, 1] / np.maximum(pts[:, 2], 1e-6) * K[1, 1] + K[1, 2]],
+                       axis=1).astype(int)
+        for i, color in enumerate(((0, 0, 255), (0, 255, 0), (255, 0, 0))):
+            cv2.line(out, tuple(uv[0]), tuple(uv[i + 1]), color, 2,
+                     cv2.LINE_AA)
+        label = "GRASP %.2f  w=%.0fmm  Z=%.0fmm" % (
+            float(grasp.get("score", 0.0)), width * 1000, depth * 1000)
+        (tw, tht), bl = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.52, 1)
+        tx = int(max(4, min(int(u) - tw // 2, out.shape[1] - tw - 6)))
+        ty = int(max(tht + 6, int(v) - h_px - 8))
+        cv2.rectangle(out, (tx - 4, ty - tht - 4),
+                      (tx + tw + 4, ty + bl + 2), (20, 20, 20), -1)
+        cv2.putText(out, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52, (0, 255, 255), 1, cv2.LINE_AA)
+        return out
+
     def _annotate(self, left, seg):
         img = left.copy()
         if self._overlay and seg:
@@ -429,6 +612,7 @@ class MeasureServer:
             cv2.putText(img, "FROZEN", (img.shape[1] - 110, 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 255), 2,
                         cv2.LINE_AA)
+        img = self._draw_grasp(img, self._grasp)
         return img
 
     # ---------- 查询 ----------
@@ -439,6 +623,8 @@ class MeasureServer:
             return {"ok": True, "size": size, "fps": self._fps,
                     "frozen": self._frozen, "overlay": self._overlay,
                     "yolo": self.yolo.ok, "seg_count": len(self._seg),
+                    "grasp_running": self._grasp_running,
+                    "has_grasp": self._grasp is not None,
                     "depth_range": [self._depth_min, self._depth_max]}
 
     def segments(self):
@@ -550,6 +736,10 @@ class _Handler(BaseHTTPRequestHandler):
                     query.get("source", ["refined"])[0]))
             elif path == "/api/seg":
                 self._json(srv.segments())
+            elif path == "/api/grasp":
+                self._json(srv.start_grasp())
+            elif path == "/api/grasp_status":
+                self._json(srv.grasp_status())
             elif path == "/api/freeze":
                 on = query.get("on", ["1"])[0].lower() not in ("0", "false", "no", "")
                 srv.set_frozen(on)
