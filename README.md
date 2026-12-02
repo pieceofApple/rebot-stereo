@@ -43,6 +43,7 @@ rebot-stereo/
 ├── calibration/            # 采集 + 标定 + 标定结果
 ├── yolo/                   # YOLO11n-seg 实例分割 + XYZ
 ├── tools/hggd/             # HGGD：双目 -> 6-DoF 抓取（CPU / RK3588）
+├── ros2_ws/                # ROS 2 真机集成（HGGD -> reBotArm 驱动）
 ├── samples/                # 离线测试用双目图
 ├── docs/                   # 效果图 / 选型与部署分析
 └── scripts/                # 下载模型 / 启动网页
@@ -181,6 +182,22 @@ YOLO 只负责剔除 `person`。也可用 `--mask target_mask.png` 提供自定�
 链路、已做优化和执行段缺口见
 [`docs/pipeline.md`](docs/pipeline.md)；RK3588 细节见
 [`docs/hggd_rk3588_feasibility.md`](docs/hggd_rk3588_feasibility.md)。
+
+### ROS 2 真机集成
+
+`ros2_ws/` 把本仓库的 HGGD 位姿接到官方 `reBotArmController_ROS2` 驱动上：
+
+```bash
+cd ros2_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --base-paths src third_party/reBotArmController_ROS2/src --symlink-install
+ros2 launch rebot_stereo_grasp grasp_bridge.launch.py
+ros2 service call /rebot_stereo_grasp/detect std_srvs/srv/Trigger
+```
+
+输出 `base_link` 下的 `/rebot_stereo_grasp/target_pose` 和 `/rebot_stereo_grasp/width`。
+手眼标定、碰撞、MoveIt 执行和夹爪宽度映射仍待接入，详见
+[`ros2_ws/README.md`](ros2_ws/README.md)。
 
 ## 精度与限制
 

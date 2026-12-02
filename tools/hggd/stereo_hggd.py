@@ -696,8 +696,17 @@ def main():
 
     mono = None
     if args.rgb and args.depth:
-        lr = cv2.imread(args.rgb, cv2.IMREAD_COLOR)
-        depth = cv2.imread(args.depth, cv2.IMREAD_UNCHANGED).astype(np.float32)
+        # ``.npy`` lets the ROS bridge hand over arrays without requiring
+        # OpenCV in the rclpy process; ordinary PNG/JPG still uses cv2.
+        if args.rgb.lower().endswith(".npy"):
+            lr = np.load(args.rgb)
+        else:
+            lr = cv2.imread(args.rgb, cv2.IMREAD_COLOR)
+        if args.depth.lower().endswith(".npy"):
+            depth = np.load(args.depth)
+        else:
+            depth = cv2.imread(args.depth, cv2.IMREAD_UNCHANGED)
+        depth = np.asarray(depth, dtype=np.float32)
         if depth.ndim == 3:
             depth = depth[..., 0]
         if lr is None or depth is None:

@@ -1,0 +1,57 @@
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    args = [
+        DeclareLaunchArgument("rgb_topic", default_value="/stereo/left/image_raw"),
+        DeclareLaunchArgument("depth_topic", default_value="/stereo/depth"),
+        DeclareLaunchArgument(
+            "camera_info_topic", default_value="/stereo/left/camera_info"
+        ),
+        DeclareLaunchArgument("base_frame", default_value="base_link"),
+        DeclareLaunchArgument("camera_frame", default_value=""),
+        DeclareLaunchArgument("roi", default_value="0.15,0.20,0.75,1.00"),
+        DeclareLaunchArgument("max_width", default_value="0.09"),
+        DeclareLaunchArgument("min_width", default_value="0.010"),
+        DeclareLaunchArgument("hggd_python", default_value=""),
+        DeclareLaunchArgument("hggd_script", default_value=""),
+        DeclareLaunchArgument("tf_fallback_latest", default_value="true"),
+        DeclareLaunchArgument("use_sim_time", default_value="false"),
+    ]
+
+    node = Node(
+        package="rebot_stereo_grasp",
+        executable="grasp_bridge",
+        name="rebot_stereo_grasp",
+        output="screen",
+        parameters=[
+            {
+                "rgb_topic": LaunchConfiguration("rgb_topic"),
+                "depth_topic": LaunchConfiguration("depth_topic"),
+                "camera_info_topic": LaunchConfiguration("camera_info_topic"),
+                "base_frame": LaunchConfiguration("base_frame"),
+                "camera_frame": LaunchConfiguration("camera_frame"),
+                "roi": LaunchConfiguration("roi"),
+                "max_width": ParameterValue(
+                    LaunchConfiguration("max_width"), value_type=float
+                ),
+                "min_width": ParameterValue(
+                    LaunchConfiguration("min_width"), value_type=float
+                ),
+                "hggd_python": LaunchConfiguration("hggd_python"),
+                "hggd_script": LaunchConfiguration("hggd_script"),
+                "tf_fallback_latest": ParameterValue(
+                    LaunchConfiguration("tf_fallback_latest"), value_type=bool
+                ),
+                "use_sim_time": ParameterValue(
+                    LaunchConfiguration("use_sim_time"), value_type=bool
+                ),
+            }
+        ],
+    )
+
+    return LaunchDescription(args + [node])
