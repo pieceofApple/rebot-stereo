@@ -34,7 +34,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "depth"))
 
 import camera_config as cc                      # noqa: E402
-from mono_fusion import build_disparity         # noqa: E402
+from mono_fusion import (MonoDepth, build_disparity,  # noqa: E402
+                         process_pair)
 from hggd_core import HGGD, project, _median_depth  # noqa: E402
 
 
@@ -69,37 +70,64 @@ def grab(args):
     return split_stereo(last)
 
 
-def stereo_depth(left, right, work_w):
+def stereo_depth(left, right, work_w, source="refined", mono_model=None):
+    """Return (rectified left, depth mm, K, disparity, stereo_ms, mono_ms).
+
+    ``source``:
+      - ``stereo``  : raw SGBM only.  Fast, but holes exactly on low-texture
+                      and transparent objects.
+      - ``fused``   : SGBM where valid, mono prior in the holes.
+      - ``refined`` : mono skeleton + low-frequency stereo correction.  This
+                      is the continuous / edge-preserving depth the rest of
+                      the project uses, and what HGGD should see.
+    """
     rect = cc.build_rectification(work_w)
     w, h = rect["size"]
-    left = cv2.resize(left, (w, h), interpolation=cv2.INTER_AREA)
-    right = cv2.resize(right, (w, h), interpolation=cv2.INTER_AREA)
-    lr = cv2.remap(left, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
-    rr = cv2.remap(right, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
-    nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], 180.0)))
     t0 = time.time()
-    disp = build_disparity(lr, rr, nd)
+    if source == "stereo":
+        left_r = cv2.resize(left, (w, h), interpolation=cv2.INTER_AREA)
+        right_r = cv2.resize(right, (w, h), interpolation=cv2.INTER_AREA)
+        lr = cv2.remap(left_r, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
+        rr = cv2.remap(right_r, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
+        nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], 180.0)))
+        disp = build_disparity(lr, rr, nd)
+        t_mono = 0.0
+    else:
+        if mono_model is None:
+            raise SystemExit("--depth-source %s needs --mono-model" % source)
+        res = process_pair(left, right, mono_model, w, h, rect=rect)
+        lr, rr, nd = res["left"], res["right"], res["nd"]
+        disp = res["d_fused"] if source == "fused" else res["d_refined"]
+        t_mono = res["t_mono"]
     dt = time.time() - t0
     xyz = cv2.reprojectImageTo3D(disp, rect["Q"], handleMissingValues=True)
     z = np.nan_to_num(xyz[..., 2], nan=0.0, posinf=0.0, neginf=0.0)
     z[(z < 100) | (z > 6000)] = 0
     K = rect["P1"][:3, :3].copy()
-    return lr, z.astype(np.float32), K, disp, dt
+    return lr, z.astype(np.float32), K, disp, dt, t_mono
 
 
 def depth_color(z):
-    v = np.clip((z - 200.0) / (3000.0 - 200.0), 0, 1)
+    """Near red / far blue, auto-stretched to the current scene."""
+    valid = z[z > 0]
+    if valid.size:
+        lo, hi = np.percentile(valid, [2, 98])
+        hi = max(hi, lo + 150.0)
+    else:
+        lo, hi = 200.0, 3000.0
+    v = np.clip((z - lo) / (hi - lo), 0, 1)
     v = (v * 255).astype(np.uint8)
     out = cv2.applyColorMap(255 - v, cv2.COLORMAP_JET)   # near red, far blue
     out[z <= 0] = 0
     return out
 
 
-def draw_rects(img, grasps, iw, ih, limit=20):
+def draw_rects(img, grasps, roi, iw, ih, limit=12):
     out = img.copy()
-    sx, sy = img.shape[1] / iw, img.shape[0] / ih
+    x0, y0, x1, y1 = roi
+    sx, sy = (x1 - x0) / iw, (y1 - y0) / ih
     for g in grasps[:limit]:
-        cx, cy = g["r"] * sx, g["c"] * sy
+        cx, cy = x0 + g["r"] * sx, y0 + g["c"] * sy
         w = g["width_px"] * sx
         h = 20 * sy
         th = g["theta"]
@@ -114,7 +142,28 @@ def draw_rects(img, grasps, iw, ih, limit=20):
     return out
 
 
-def draw_axes(img, grasps, K, limit=12):
+def draw_heatmap(img, loc_map, roi, mask=None):
+    """Overlay the (320x160) heat-map only inside the ROI."""
+    x0, y0, x1, y1 = roi
+    loc = loc_map[0, 0].detach().cpu().numpy()
+    loc = (loc - loc.min()) / (loc.max() - loc.min() + 1e-9)
+    hm = cv2.resize(np.ascontiguousarray(loc.T), (x1 - x0, y1 - y0))
+    if mask is not None:
+        hm = hm.copy()
+        hm[mask[y0:y1, x0:x1]] = 0.0
+    out = img.copy()
+    heat = cv2.applyColorMap((hm * 255).astype(np.uint8), cv2.COLORMAP_JET)
+    out[y0:y1, x0:x1] = cv2.addWeighted(out[y0:y1, x0:x1], 0.45, heat, 0.55, 0)
+    if mask is not None and mask.any():
+        contours, _ = cv2.findContours(mask.astype(np.uint8),
+                                       cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, contours, -1, (255, 255, 255), 2)
+        cv2.putText(out, "person excluded", (x0 + 6, max(16, y0 + 18)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    return out
+
+
+def draw_axes(img, grasps, K, limit=8):
     out = img.copy()
     axis_len = 0.03
     for g in grasps[:limit]:
@@ -143,6 +192,92 @@ def save_ply(path, pts, colors):
             f.write(f"{x/1000.0:.4f} {y/1000.0:.4f} {z/1000.0:.4f} {int(c[0])} {int(c[1])} {int(c[2])}\n")
 
 
+def yolo_predict(rgb, model_path, conf=0.25):
+    try:
+        from ultralytics import YOLO
+    except ImportError:
+        print("warning: ultralytics not installed, YOLO features disabled")
+        return None
+    if not os.path.exists(model_path):
+        print(f"warning: {model_path} not found, YOLO features disabled")
+        return None
+    net = YOLO(model_path)
+    return net(rgb, verbose=False, conf=float(conf))[0]
+
+
+def person_mask_from(res, shape):
+    """YOLO11n-seg person mask in full-image pixel coordinates."""
+    if res is None or res.masks is None:
+        return None
+    h, w = shape
+    mask = np.zeros((h, w), np.uint8)
+    classes = res.boxes.cls.int().cpu().tolist() if res.boxes is not None else []
+    for cid, m in zip(classes, res.masks.data.cpu().numpy()):
+        if int(cid) != 0:           # COCO person
+            continue
+        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+        mask |= (m > 0.5).astype(np.uint8)
+    return mask.astype(bool) if mask.any() else None
+
+
+def target_roi_from(res, target, shape, pad=0.25):
+    """Crop around the best YOLO box whose class matches ``target``.
+
+    ``target`` can be a COCO class name (``"cell phone"``, ``"cup"``,
+    ``"keyboard"``) or an integer id.  This is the simplest form of
+    region steering: HGGD then only sees the chosen object, not the
+    keyboard / cables / person next to it.
+    """
+    if res is None or res.boxes is None or not len(res.boxes):
+        return None
+    h, w = shape
+    names = res.names
+    cands = []
+    for cid, conf, box in zip(res.boxes.cls.int().cpu().tolist(),
+                              res.boxes.conf.cpu().tolist(),
+                              res.boxes.xyxy.cpu().tolist()):
+        name = names[int(cid)]
+        hit = (int(target) == int(cid)) if str(target).isdigit() else \
+            (str(target).lower() in name.lower())
+        if not hit:
+            continue
+        x0, y0, x1, y1 = box
+        cands.append((float(conf), (x1 - x0) * (y1 - y0), (x0, y0, x1, y1), name))
+    if not cands:
+        print(f"warning: YOLO found no target '{target}', keeping --roi")
+        return None
+    conf, _area, box, name = max(cands, key=lambda c: (c[0], c[1]))
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    px, py = max(20.0, bw * pad), max(20.0, bh * pad)
+    x0, x1 = max(0, int(x0 - px)), min(w, int(x1 + px))
+    y0, y1 = max(0, int(y0 - py)), min(h, int(y1 + py))
+    if x1 - x0 < 48 or y1 - y0 < 48:
+        return None
+    print(f"target '{name}' conf {conf:.2f} -> ROI {(x0, y0, x1, y1)}")
+    return x0, y0, x1, y1
+
+
+def parse_roi(text, width, height):
+    """x0,y0,x1,y1 -> integer pixel ROI."""
+    try:
+        vals = [float(v) for v in text.split(",")]
+    except ValueError:
+        raise SystemExit("--roi expects x0,y0,x1,y1")
+    if len(vals) != 4:
+        raise SystemExit("--roi expects x0,y0,x1,y1")
+    x0, y0, x1, y1 = vals
+    if max(vals) <= 1.0:          # normalised
+        x0, y0, x1, y1 = x0 * width, y0 * height, x1 * width, y1 * height
+    x0, x1 = sorted((int(round(x0)), int(round(x1))))
+    y0, y1 = sorted((int(round(y0)), int(round(y1))))
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, x1), min(height, y1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        raise SystemExit(f"ROI too small: {(x0, y0, x1, y1)}")
+    return x0, y0, x1, y1
+
+
 # --------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser()
@@ -164,12 +299,40 @@ def main():
                     help="gripper limit (m); B601-DM = 0.09")
     ap.add_argument("--depth-scale", default="auto",
                     help="'auto' scales the model depth channel so median=600 mm")
+    ap.add_argument("--depth-source", default="refined",
+                    choices=("refined", "fused", "stereo"),
+                    help="refined = mono + stereo residual (default); "
+                         "stereo = raw SGBM (holes on keyboard / transparent objects)")
+    ap.add_argument("--mono-model",
+                    default=os.path.join(ROOT, "depth", "models",
+                                         "depth_anything_v2_small.onnx"))
+    ap.add_argument("--roi", default="0.15,0.20,0.75,1.00",
+                    help="tabletop ROI as x0,y0,x1,y1 (normalised 0-1 or pixels). "
+                         "HGGD needs an object-centric crop; the full room makes "
+                         "the heat-map fire on the person / nearest clutter. "
+                         "Default is the B601 desk workspace; use 0,0,1,1 for "
+                         "the full frame.")
     ap.add_argument("--fx", type=float, default=None)
     ap.add_argument("--fy", type=float, default=None)
     ap.add_argument("--cx", type=float, default=None)
     ap.add_argument("--cy", type=float, default=None)
     ap.add_argument("--z-min", type=float, default=150.0, help="mm")
     ap.add_argument("--z-max", type=float, default=1000.0, help="mm")
+    ap.add_argument("--ball-scale", type=float, default=None,
+                    help="region-aggregation radius = width_m * ball_scale; "
+                         "default reproduces HGGD's get_6d_width() convention")
+    ap.add_argument("--target", default=None,
+                    help="YOLO class name/id to steer the ROI, e.g. "
+                         "'cell phone', 'cup', 'keyboard'")
+    ap.add_argument("--exclude-person", dest="exclude_person",
+                    action="store_true", default=True,
+                    help="remove YOLO person pixels from the heat-map (default)")
+    ap.add_argument("--no-exclude-person", dest="exclude_person",
+                    action="store_false",
+                    help="keep the raw HGGD heat-map")
+    ap.add_argument("--yolo-model",
+                    default=os.path.join(ROOT, "yolo", "yolo11n-seg.pt"))
+    ap.add_argument("--yolo-conf", type=float, default=0.25)
     ap.add_argument("--dump-frame", action="store_true",
                     help="save the captured stereo pair next to the outputs")
     ap.add_argument("--device", default="cpu")
@@ -177,6 +340,7 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
 
+    mono = None
     if args.rgb and args.depth:
         lr = cv2.imread(args.rgb, cv2.IMREAD_COLOR)
         depth = cv2.imread(args.depth, cv2.IMREAD_UNCHANGED).astype(np.float32)
@@ -190,15 +354,21 @@ def main():
         K = np.array([[args.fx or 927.16973877, 0, args.cx or 651.31506348],
                       [0, args.fy or 927.36688232, args.cy or 349.62133789],
                       [0, 0, 1]], np.float32)
-        t_stereo = 0.0
+        t_stereo = t_mono = 0.0
+        if args.depth_source != "stereo":
+            print("note: --rgb/--depth already supplies depth; "
+                  "--depth-source is ignored")
     else:
+        if args.depth_source != "stereo":
+            mono = MonoDepth(args.mono_model)
         left, right = grab(args)
         h0, w0 = left.shape[:2]
         if args.dump_frame:
             cv2.imwrite(os.path.join(args.out, "frame_left.png"), left)
             cv2.imwrite(os.path.join(args.out, "frame_right.png"), right)
-        t0 = time.time()
-        lr, depth, K, disp, t_stereo = stereo_depth(left, right, args.work)
+        lr, depth, K, disp, t_stereo, t_mono = stereo_depth(
+            left, right, args.work, args.depth_source, mono)
+
     valid = depth[depth > 0]
     med = float(np.median(valid)) if valid.size else 0.0
     if args.depth_scale == "auto":
@@ -207,36 +377,72 @@ def main():
     else:
         scale = float(args.depth_scale)
 
-    print(f"stereo {args.work}px: {t_stereo*1000:.0f} ms, "
-          f"depth median {med:.0f} mm, valid {valid.size/depth.size*100:.0f}%")
+    roi = (0, 0, lr.shape[1], lr.shape[0])
+    if args.roi:
+        roi = parse_roi(args.roi, lr.shape[1], lr.shape[0])
+
+    print(f"depth source {args.depth_source}: {t_stereo*1000:.0f} ms total"
+          + (f" (mono {t_mono*1000:.0f} ms)" if t_mono else "")
+          + f" | median {med:.0f} mm, valid {valid.size/depth.size*100:.0f}%")
     print(f"model depth scale x{scale:.2f} (so median -> {med*scale:.0f} mm)")
+
+    person_mask = None
+    yolo_res = None
+    if args.exclude_person or args.target:
+        t0 = time.time()
+        yolo_res = yolo_predict(lr, args.yolo_model, args.yolo_conf)
+        if yolo_res is not None:
+            print(f"YOLO: {time.time()-t0:.2f} s")
+    if args.exclude_person and yolo_res is not None:
+        person_mask = person_mask_from(yolo_res, lr.shape[:2])
+        if person_mask is not None:
+            print(f"person mask: {person_mask.mean()*100:.1f}% of frame")
+    if args.target:
+        target_roi = target_roi_from(yolo_res, args.target, lr.shape[:2])
+        if target_roi is not None:
+            roi = target_roi
+    print(f"ROI {roi}  ({roi[2]-roi[0]}x{roi[3]-roi[1]})")
 
     model = HGGD(args.checkpoint, device=args.device)
     t0 = time.time()
     res = model.run(lr, depth, K, model_size=(args.input_w, args.input_h),
                     depth_scale=scale, center_num=args.center_num,
                     topk=args.topk, max_width_m=args.max_width,
-                    z_min_mm=args.z_min, z_max_mm=args.z_max)
-    print(f"HGGD: {time.time()-t0:.2f} s  2D={len(res['grasps2d'])}  6D={len(res['grasps6d'])}")
+                    z_min_mm=args.z_min, z_max_mm=args.z_max, roi=roi,
+                    ball_scale=args.ball_scale, mask=person_mask)
+    st = res["stats"]
+    print(f"HGGD: {time.time()-t0:.2f} s  2D={len(res['grasps2d'])}  "
+          f"6D={len(res['grasps6d'])}")
+    print(f"  rejected: no-depth={st.get('no_depth', 0)} "
+          f"z-outside={st.get('z_range', 0)} "
+          f"width>{args.max_width*1000:.0f}mm={st.get('width', 0)} "
+          f"few-points={st.get('few_points', 0)} "
+          f"|gamma|>60deg={st.get('gamma', 0)}")
 
     # ---- outputs ----
     cv2.imwrite(os.path.join(args.out, "01_left_depth.jpg"),
                 np.hstack([lr, depth_color(depth)]))
 
-    loc = res["loc_map"][0, 0].detach().cpu().numpy()
-    loc = (loc - loc.min()) / (loc.max() - loc.min() + 1e-9)
-    loc_img = cv2.resize(np.ascontiguousarray(loc.T), (lr.shape[1], lr.shape[0]))
-    heat = cv2.applyColorMap((loc_img * 255).astype(np.uint8), cv2.COLORMAP_JET)
-    cv2.imwrite(os.path.join(args.out, "02_heatmap.jpg"),
-                cv2.addWeighted(lr, 0.45, heat, 0.55, 0))
+    heat_img = draw_heatmap(lr, res["loc_map"], roi, person_mask)
+    cv2.rectangle(heat_img, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1),
+                  (0, 255, 255), 1)
+    cv2.imwrite(os.path.join(args.out, "02_heatmap.jpg"), heat_img)
 
-    cv2.imwrite(os.path.join(args.out, "03_grasps2d.jpg"),
-                draw_rects(lr, res["grasps2d"], args.input_w, args.input_h))
+    rect_img = draw_rects(lr, res["grasps2d"], roi,
+                          args.input_w, args.input_h)
+    cv2.rectangle(rect_img, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1),
+                  (0, 255, 255), 1)
+    cv2.imwrite(os.path.join(args.out, "03_grasps2d.jpg"), rect_img)
     cv2.imwrite(os.path.join(args.out, "04_grasps3d.jpg"),
                 draw_axes(lr, res["grasps6d"], K))
 
-    payload = dict(image=args.image, work=args.work, depth_median_mm=med,
-                   depth_scale=scale, grasp2d=len(res["grasps2d"]),
+    payload = dict(image=args.image, work=args.work,
+                   depth_source=args.depth_source,
+                   depth_median_mm=med, depth_scale=scale,
+                   roi=list(roi), grasp2d=len(res["grasps2d"]),
+                   person_masked_px=int(person_mask.sum())
+                   if person_mask is not None else 0,
+                   rejected=res["stats"],
                    grasps=[{k: g[k] for k in
                             ("translation", "rotation", "score", "width",
                              "theta", "gamma", "beta", "depth", "pixel")}
@@ -247,7 +453,8 @@ def main():
     if res["grasps6d"]:
         pts, uv = res["pts"], res["uv"]
         step = max(1, len(pts) // 60000)
-        cols = lr[uv[::step, 1], uv[::step, 0]][:, ::-1]
+        rx0, ry0 = res["roi"][0], res["roi"][1]
+        cols = lr[uv[::step, 1] + ry0, uv[::step, 0] + rx0][:, ::-1]
         save_ply(os.path.join(args.out, "cloud.ply"),
                  (pts[::step] * 1000.0).astype(np.float32), cols)
         print("\ntop grasps (camera frame, metres):")
@@ -258,19 +465,31 @@ def main():
                   f"XYZ ({t[0]:+.3f},{t[1]:+.3f},{t[2]:+.3f})  "
                   f"g/b {math.degrees(g['gamma']):+6.1f}/{math.degrees(g['beta']):+6.1f}")
     else:
-        print("no 6-DoF grasp survived width/length filtering")
+        print("no 6-DoF grasp survived filtering")
         if res["grasps2d"]:
-            zs = []
-            for g in res["grasps2d"]:
-                zs.append(_median_depth(depth, g["r"] * (depth.shape[1] / args.input_w),
-                                        g["c"] * (depth.shape[0] / args.input_h), 2))
+            rx0, ry0, rx1, ry1 = res["roi"]
+            sx = (rx1 - rx0) / args.input_w
+            sy = (ry1 - ry0) / args.input_h
+            zs = [_median_depth(depth, rx0 + g["r"] * sx,
+                                ry0 + g["c"] * sy, 3)
+                  for g in res["grasps2d"]]
             zs = [z for z in zs if z > 0]
             print(f"  2D found {len(res['grasps2d'])} candidates, "
                   f"valid depth at centres: {len(zs)}"
                   + (f" (median {np.median(zs):.0f} mm)" if zs else ""))
-            if not zs:
-                print("  hint: the centres have no stereo depth; point the camera "
-                      "at a textured object 0.15-1.0 m away")
+        hints = []
+        if st.get("no_depth", 0):
+            hints.append("--depth-source refined (fill SGBM holes)")
+        if st.get("width", 0):
+            hints.append(f"predicted widths exceed {args.max_width*1000:.0f} mm; "
+                         "move closer or tighten --roi")
+        if st.get("z_range", 0):
+            hints.append(f"centres outside {args.z_min:.0f}-{args.z_max:.0f} mm")
+        if not args.roi:
+            hints.append("--roi x0,y0,x1,y1 around the tabletop "
+                         "(full room -> heat-map on the person/clutter)")
+        if hints:
+            print("  hints: " + "; ".join(hints))
 
     print(f"\nwrote {args.out}/01_left_depth.jpg ... 04_grasps3d.jpg, grasps.json")
 

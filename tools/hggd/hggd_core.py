@@ -106,11 +106,19 @@ class HGGD:
     @staticmethod
     def decode_2d(loc, cls, th_off, dp_off, wd_off,
                   center_num=64, sigma=10.0, nms_px=GRID,
-                  score_thr=0.01, rotation_num=1):
-        """Mirror of anchor_output_process + select_2d_center + jit_detect_2d."""
+                  score_thr=0.01, rotation_num=1, mask=None):
+        """Mirror of anchor_output_process + select_2d_center + jit_detect_2d.
+
+        ``mask`` is an optional boolean map in *model* coordinates
+        (320 x 160, rows = image x).  Masked pixels are removed from the
+        heat-map before centre sampling (used for the person mask).
+        """
         import cv2
         loc = torch.clamp(torch.sigmoid(loc), 1e-4, 1 - 1e-4)
         loc_np = cv2.GaussianBlur(loc[0, 0].cpu().numpy(), (9, 9), sigma)
+        if mask is not None:
+            loc_np = loc_np.copy()
+            loc_np[mask] = 0.0
 
         cls_np = torch.clamp(torch.sigmoid(cls), 1e-4, 1 - 1e-4)[0].cpu().numpy()
         th = th_off[0].clamp(-0.5, 0.5).cpu().numpy()
@@ -205,42 +213,82 @@ class HGGD:
     @torch.no_grad()
     def decode_6d(self, grasps, feats, pts, uv, depth_mm, K, model_size,
                   topk=10, max_width_m=0.09, min_points=32, group_num=512,
-                  z_min_mm=150.0, z_max_mm=1000.0, rng=None):
+                  z_min_mm=150.0, z_max_mm=1000.0, roi=None, stats=None,
+                  ball_scale=None, rng=None):
+        """Decode 6-DoF grasps.
+
+        ``depth_mm`` / ``K`` / ``pts`` are in the full-image frame.
+        ``uv`` is the pixel coordinate of every point *inside the ROI crop*
+        (it matches ``feats``, which came from the cropped network input).
+        """
+        if stats is None:
+            stats = {}
+        stats.setdefault("total2d", len(grasps))
+        for key in ("no_depth", "z_range", "width", "few_points", "gamma"):
+            stats.setdefault(key, 0)
+
         if not grasps:
             return []
 
-        h0, w0 = depth_mm.shape
+        full_h, full_w = depth_mm.shape
         iw, ih = model_size
+        if roi is None:
+            x0, y0, x1, y1 = 0, 0, full_w, full_h
+        else:
+            x0, y0, x1, y1 = [int(v) for v in roi]
+            x0, y0 = max(0, x0), max(0, y0)
+            x1, y1 = min(full_w, x1), min(full_h, y1)
+        crop_w, crop_h = x1 - x0, y1 - y0
         rng = rng or np.random.default_rng(0)
 
         info, groups, valid = [], [], []
         for g in grasps:
-            # model pixel -> original pixel
-            x = g["r"] * (w0 / iw)
-            y = g["c"] * (h0 / ih)
+            # model pixel -> full-image pixel
+            x = x0 + g["r"] * (crop_w / iw)
+            y = y0 + g["c"] * (crop_h / ih)
             z = _median_depth(depth_mm, x, y, 2)
-            if z <= 0 or not (z_min_mm <= z <= z_max_mm):
+            if z <= 0:
+                stats["no_depth"] += 1
+                continue
+            if not (z_min_mm <= z <= z_max_mm):
+                stats["z_range"] += 1
                 continue
             z += g["depth_delta"]
             if z <= 0:
+                stats["z_range"] += 1
                 continue
-            # width in metres (same formula as RectGrasp.get_6d_width)
-            fx_model = float(K[0, 0]) * (iw / w0)
-            width_m = g["width_px"] * (z / 1000.0) / fx_model
+            # width in metres: model px -> crop px -> metres at depth z
+            # (same construction as RectGrasp.get_6d_width)
+            width_m = (g["width_px"] * (crop_w / iw) * (z / 1000.0)
+                       / float(K[0, 0]))
             if width_m > max_width_m or width_m < 0.005:
+                stats["width"] += 1
                 continue
             center = self.lift_pixel(x, y, z, K)
 
+            # The reference implementation uses width_px * depth / fx_full
+            # as the ball-query radius (RectGrasp.get_6d_width), i.e. a
+            # smaller neighbourhood than the final metric width.  LocalNet
+            # was trained with that convention; ball_scale=1 uses the full
+            # width instead (useful for a quick A/B test).
+            if ball_scale is None:
+                radius_m = (g["width_px"] * (z / 1000.0)
+                            / float(K[0, 0]))
+            else:
+                radius_m = width_m * float(ball_scale)
+            radius_m = max(radius_m, 0.01)
+
             d = np.linalg.norm(pts - center, axis=1)
-            idx = np.nonzero(d < width_m)[0]
+            idx = np.nonzero(d < radius_m)[0]
             if idx.size < min_points:
+                stats["few_points"] += 1
                 continue
             if idx.size >= group_num:
                 idx = rng.choice(idx, group_num, replace=False)
             else:
                 idx = rng.choice(idx, group_num, replace=True)
             xyz = (pts[idx] - center).astype(np.float32)
-            f = self._features_at(feats, uv[idx], (w0, h0), model_size)
+            f = self._features_at(feats, uv[idx], (crop_w, crop_h), model_size)
             groups.append(np.concatenate([xyz, f], axis=1))
             info.append([g["theta"], g["width_px"], g["depth_delta"]])
             valid.append(dict(g, x=x, y=y, z_mm=z, width_m=width_m,
@@ -266,6 +314,7 @@ class HGGD:
                 gamma = float(self.gamma[a % ANCHOR_N]) * math.pi / 2
                 beta = float(self.beta[a // ANCHOR_N]) * math.pi / 2
                 if abs(gamma) > math.pi / 3:
+                    stats["gamma"] += 1
                     continue
                 center = g["center"] + off[i, a].astype(np.float32)
                 rot = _rotation_from_2d(dict(g, gamma=gamma, beta=beta))
@@ -287,16 +336,60 @@ class HGGD:
     # ------------------------------------------------------------------ #
     def run(self, rgb_bgr, depth_mm, K, model_size=(320, 160),
             depth_scale=1.0, center_num=64, topk=10, max_width_m=0.09,
-            z_min_mm=150.0, z_max_mm=1000.0):
-        x = self.preprocess(rgb_bgr, depth_mm, model_size, depth_scale)
+            z_min_mm=150.0, z_max_mm=1000.0, roi=None, ball_scale=None,
+            mask=None):
+        """Run the whole 2D -> 6D chain.
+
+        ``roi = (x0, y0, x1, y1)`` in pixels of ``rgb_bgr`` restricts the
+        detector to a tabletop region.  HGGD was trained on object-centric
+        images; feeding a whole room (person, walls, background) makes the
+        heat-map fire on the nearest clutter instead of the objects.
+        """
+        if roi is None:
+            x0 = y0 = 0
+            x1, y1 = rgb_bgr.shape[1], rgb_bgr.shape[0]
+        else:
+            x0, y0, x1, y1 = [int(v) for v in roi]
+            x0, y0 = max(0, x0), max(0, y0)
+            x1 = min(rgb_bgr.shape[1], x1)
+            y1 = min(rgb_bgr.shape[0], y1)
+        crop_rgb = rgb_bgr[y0:y1, x0:x1]
+        crop_depth = depth_mm[y0:y1, x0:x1]
+        if crop_rgb.size == 0:
+            raise ValueError(f"empty ROI {roi}")
+
+        x = self.preprocess(crop_rgb, crop_depth, model_size, depth_scale)
         loc, cls, th, dp, wd, feats = self.forward_2d(x)
-        g2 = self.decode_2d(loc, cls, th, dp, wd, center_num=center_num)
-        pts, uv = self.make_cloud(depth_mm, K)
+
+        mask_model = None
+        if mask is not None:
+            import cv2
+            mc = (mask[y0:y1, x0:x1].astype(np.uint8) * 255)
+            # model H is image x, model W is image y -> transpose before resize
+            mask_model = cv2.resize(np.ascontiguousarray(mc.T),
+                                    (model_size[1], model_size[0]),
+                                    interpolation=cv2.INTER_NEAREST) > 0
+        g2 = self.decode_2d(loc, cls, th, dp, wd, center_num=center_num,
+                            mask=mask_model)
+
+        # Build the ROI cloud in the *crop* pixel frame (the first principal
+        # point has to be shifted too), which keeps every point within a few
+        # centimetres of the grasp centre.  Coordinates stay in the left
+        # camera frame, so no post-hoc offset is needed.
+        crop_K = K.copy()
+        crop_K[0, 2] -= x0
+        crop_K[1, 2] -= y0
+        pts, uv = self.make_cloud(crop_depth, crop_K)
+
+        stats = {}
         g6 = self.decode_6d(g2, feats, pts, uv, depth_mm, K, model_size,
                             topk=topk, max_width_m=max_width_m,
-                            z_min_mm=z_min_mm, z_max_mm=z_max_mm)
+                            z_min_mm=z_min_mm, z_max_mm=z_max_mm,
+                            roi=(x0, y0, x1, y1), stats=stats,
+                            ball_scale=ball_scale)
         return dict(grasps2d=g2, grasps6d=g6, loc_map=loc,
-                    pts=pts, uv=uv, input=x)
+                    pts=pts, uv=uv, input=x, roi=(x0, y0, x1, y1),
+                    stats=stats)
 
 
 def _nms_6d(grasps, dist_m=0.02):
@@ -348,8 +441,16 @@ def _rotation_from_2d(g):
     ux, uy = -oy, ox          # perpendicular (CCW in image coordinates)
 
     def unit(x, y):
-        v = np.array([x, y, 1.0], np.float32)
-        return v / (np.linalg.norm(v) + 1e-9)
+        # The open / upper key points sit at the *same* depth as the grasp
+        # centre (RectGrasp.to_6d_grasp_group), so their 3-D vectors have
+        # z = 0.  Putting 1.0 here (as an earlier version did) tilts the
+        # gripper axes out of the image plane and makes the drawn axes look
+        # offset from the objects.
+        v = np.array([x, y, 0.0], np.float32)
+        n = float(np.linalg.norm(v))
+        if n < 1e-9:
+            return np.array([1.0, 0.0, 0.0], np.float32)
+        return v / n
 
     x_axis = np.array([0, 0, 1], np.float32)
     R = np.stack([x_axis, unit(ox, oy), unit(ux, uy)], axis=1)
