@@ -160,7 +160,10 @@ FastSAM(segment everything) -> N 个 mask
     -> 只保留桌面 ROI 内、面积 0.2%–55% 的 mask
     -> 去掉面积 >40% 的大 mask（通常是桌面/背景）
     -> 用 mask 包含关系合并同一物体的重复/嵌套 mask
+    -> 形态学开运算去掉细长突出物（天线/线缆）
+    -> 细且贴着大物体的 mask 直接跳过
     -> 每个物体单独跑一次 HGGD（--seg-mode per-mask，默认）
+    -> 对每个物体计算 2.5D 桌面抓取（--fallback-2d）
     -> 所有 6D 抓取按 score 合并排序
 ```
 
@@ -181,11 +184,51 @@ FastSAM(segment everything) -> N 个 mask
 --fastsam-model yolo/FastSAM-s.pt
 --seg-conf 0.4 --seg-iou 0.9 --seg-imgsz 1024
 --seg-min-area 0.002 --seg-max-area 0.55 --seg-drop-largest 0.40
+--body-open 15 --thin-width 0.012      # 去细长突出物 / 跳过天线
+--fallback-2d                          # 2.5D 顶抓兜底（默认开）
 --seg-gap / --seg-color        # 兼容旧分组参数，当前按 mask 包含关系分组
 ```
 
 `person` 默认仍会被 YOLO 人掩码从热力图中剔除（`--no-exclude-person` 关闭），
 避免把操作员手臂当成抓取目标。FastSAM 只负责“分割”，不负责“识别”。
+
+### 盒子 + 天线：为什么以前抓到天线
+
+FastSAM 会把天线和盒子分成两个 mask。HGGD 单独看天线时，天线又细又像
+“可抓物”，2D 分数很高；盒子的 2D 候选在 6D 阶段被 `|gamma|>60°` 全部
+拒绝。结果就是 `tools/hggd/out` 里的抓取全落在天线上，盒子本身没有抓取。
+
+现在的处理：
+
+1. **`--body-open 15`**：对每个 mask 做形态学开运算，去掉细长突出物
+   （天线、线缆、把手），HGGD 只看到物体主体；
+2. **`--thin-width 0.012`**：如果一个 mask 的最大内切圆直径 < 12 mm，
+   并且它贴着更大的 mask，就判定为突出物并跳过；
+3. **`--fallback-2d`**（默认开）：对每个物体 body mask 计算桌面投影的
+   最小外接矩形，直接生成一个自上而下的 2.5D 抓取：
+
+   ```text
+   closing axis = 矩形短边
+   approach     = 相机 +z
+   宽度         = 短边 * 1.06 + 4 mm
+   Z            = 物体深度中位数
+   ```
+
+   即使 HGGD 因 gamma / 宽度把盒子全部拒绝，这个几何抓取仍然存在。
+
+发射器实测（0.16 m，盒体 + 天线）：
+
+| 项目 | 修正前 | 修正后 |
+|---|---|---|
+| 分割 | 盒子 + 天线 2 段 | 盒子 1 段，天线判为突出物 |
+| 顶部抓取 | 天线，宽 14–25 mm | **盒体，宽 64.6 mm** |
+| 盒体投影 | — | 57 × 73 mm（抓取宽度 64.6 mm） |
+| 天线 | 5 个 6D 抓取 | 跳过（厚 9.7 mm） |
+
+关闭方式：`--no-fallback-2d`、`--body-open 0`、`--thin-width 0`。
+
+> 这个 fallback 是 2.5D 顶抓，适合平面桌面上的盒子/袋子/卷状物；
+> 它不替代 HGGD 的任意 6D 姿态，只在 HGGD 失败或只抓到突出物时兜底。
 
 ### 手工掩码
 
@@ -218,7 +261,11 @@ python3 tools/hggd/stereo_hggd.py --camera 0 --target keyboard
 | 鼠标/收纳袋/发射器，~0.19 m | refined | `--mask pouch.png` | 7 | 4 | 收纳袋上 4 个抓取，宽度 15–24 mm |
 | 0.19 m 桌面（发射器 + 长条物体） | refined（旧） | 默认 ROI | 29 | 6 | 177 mm 饱和平台，3D 可信度低 |
 | 0.19 m 桌面（发射器 + 长条物体） | refined（新） | `--segment-all` | 40 | **8** | 13 raw → 2 个物体；Z 188–210 mm，宽度 17–51 mm |
+| 0.16 m 发射器（盒体 + 天线） | refined | `--segment-all` | — | — | 天线 9.7 mm 判为突出物并跳过；盒体 57×73 mm，顶部 64.6 mm 抓取 |
 | 本机天花板帧（~1.38 m） | refined | 默认 ROI | — | 0 | 超出 0.15–1.0 m 工作距离 |
+
+> 发射器那行用 `tools/hggd/out` 里保存的 RGB 和天线深度重建验证
+> （原始双目帧未保存）；新代码在真实 `refined` 深度上走同一条路径。
 
 CPU（Ryzen 8845HS）耗时：
 
@@ -272,6 +319,8 @@ CPU（Ryzen 8845HS）耗时：
 ## 已知限制
 
 - **没有碰撞检测**（原版依赖 `cupoch`，CUDA-only）。上真机前需要补体素碰撞。
+- **`--fallback-2d` 是 2.5D 顶抓**：假设桌面近似水平、从相机方向接近；
+  倾斜桌面或需要侧抓时以 HGGD 的 6D 结果为准。它也不处理堆叠/遮挡。
 - **FastSAM 仍是 2D 分割**：透明物体、极低对比度物体、强反光表面可能漏分；
   此时可用 `--mask` 手工兜底。
 - **per-mask 会多跑几次 HGGD**：物体多时 CPU 端会明显变慢；RK3588 上建议

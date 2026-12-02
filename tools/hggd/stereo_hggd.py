@@ -443,6 +443,110 @@ def draw_segments(img, masks, labels=None):
     return out
 
 
+def make_body_mask(mask, open_px=15):
+    """Remove thin protrusions (antenna, cable, handle) from an object mask.
+
+    HGGD tends to fire on a thin antenna because it looks easy to grasp,
+    even when the real object is the box it is attached to.  A
+    morphological opening with a kernel larger than the protrusion keeps
+    the compact body.  If the object itself is small, the opened mask is
+    discarded and the original is returned.
+    """
+    if open_px is None or int(open_px) <= 1:
+        return mask
+    k = int(open_px)
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    body = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN,
+                            ker).astype(bool)
+    if body.sum() < 0.25 * mask.sum():
+        return mask
+    return body
+
+
+def footprint_from_mask(mask, depth_mm, K, min_points=80, z_fallback=None):
+    """Top-down footprint (minimum-area rectangle) of a masked object.
+
+    Returns width (short side, metres), length (long side), centre in the
+    camera x-y plane, the closing-axis angle and the median depth.  Pixels
+    without depth use the segment median (and, if the whole object has no
+    depth, the local/scene median), so sparse stereo or a black object
+    does not break the rectangle.
+    """
+    valid = mask & (depth_mm > 0)
+    ys, xs = np.nonzero(mask)
+    if xs.size < min_points:
+        return None
+    if int(valid.sum()) >= min_points:
+        z_med = float(np.median(depth_mm[valid]))
+    else:
+        y0, y1 = max(0, int(ys.min())), int(ys.max()) + 1
+        x0, x1 = max(0, int(xs.min())), int(xs.max()) + 1
+        near = depth_mm[y0:y1, x0:x1]
+        near = near[near > 0]
+        z_med = float(np.median(near)) if near.size >= min_points \
+            else float(z_fallback or 0.0)
+        if z_med <= 0:
+            return None
+    z = np.where(depth_mm[ys, xs] > 0, depth_mm[ys, xs], z_med)
+    z = z.astype(np.float32) / 1000.0
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    pts = np.stack([(xs - cx) * z / fx, (ys - cy) * z / fy], 1)
+    rect = cv2.minAreaRect(pts.astype(np.float32))
+    box = cv2.boxPoints(rect)
+    d1, d2 = box[1] - box[0], box[2] - box[1]
+    n1, n2 = float(np.linalg.norm(d1)), float(np.linalg.norm(d2))
+    if n1 <= n2:
+        short, width, length = d1, n1, n2
+    else:
+        short, width, length = d2, n2, n1
+    if width <= 1e-6:
+        return None
+    theta = float(math.atan2(short[1], short[0]))
+    return dict(center=[float(rect[0][0]), float(rect[0][1])],
+                width=width, length=length, theta=theta,
+                z_mm=z_med, pixel=[float(xs.mean()), float(ys.mean())],
+                n=int(mask.sum()))
+
+
+def mask_thickness_m(mask, z_mm, K):
+    """Largest inscribed-circle diameter of a mask, in metres.
+
+    A thin antenna/cable has a small value even if its bounding rectangle
+    is inflated by a thick connector; a box body has a large value.
+    """
+    if not mask.any() or z_mm <= 0:
+        return 0.0
+    dist = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    return 2.0 * float(dist.max()) * (z_mm / 1000.0) / float(K[0, 0])
+
+
+def geometric_grasp(fp, max_width, min_width):
+    """Build a top-down 2.5D grasp from a footprint.
+
+    Closing axis = short side of the footprint, approach = camera +z,
+    finger-length axis = the perpendicular.  This is the same rotation
+    convention as ``_rotation_from_2d`` (column 0 = approach).
+    """
+    width = float(fp["width"])
+    if width > max_width or width < min_width:
+        return None
+    a = float(fp["theta"])
+    x_axis = np.array([0.0, 0.0, 1.0], np.float32)
+    y_axis = np.array([math.cos(a), math.sin(a), 0.0], np.float32)
+    z_axis = np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
+    R = np.stack([x_axis, y_axis, z_axis], axis=1)
+    grasp_w = min(max_width, width * 1.06 + 0.004)
+    return dict(
+        translation=[float(fp["center"][0]), float(fp["center"][1]),
+                     float(fp["z_mm"]) / 1000.0],
+        rotation=R.tolist(), score=0.52, width=float(grasp_w),
+        theta=a, gamma=0.0, beta=0.0,
+        depth=float(fp["z_mm"]) / 1000.0,
+        pixel=[int(fp["pixel"][0]), int(fp["pixel"][1])],
+        source="geometric")
+
+
 def parse_roi(text, width, height):
     """x0,y0,x1,y1 -> integer pixel ROI."""
     try:
@@ -548,11 +652,21 @@ def main():
                     choices=("per-mask", "union"),
                     help="per-mask runs HGGD on every class-agnostic segment "
                          "(recovers the single-object behaviour in clutter); "
-                         "union runs it once on the union mask")
+                         "union runs it once on the union mask (no 2.5D "
+                         "fallback)")
     ap.add_argument("--seg-gap", type=int, default=12,
                     help="merge touching segment fragments within this many px")
     ap.add_argument("--seg-color", type=float, default=32.0,
                     help="max mean-Lab distance for merging adjacent fragments")
+    ap.add_argument("--body-open", type=int, default=15,
+                    help="morphological opening (px) to drop thin protrusions "
+                         "(antenna/cable) before HGGD; 0 disables")
+    ap.add_argument("--thin-width", type=float, default=0.012,
+                    help="a segment narrower than this (m) and attached to a "
+                         "larger object is treated as a protrusion and skipped")
+    ap.add_argument("--no-fallback-2d", dest="fallback_2d",
+                    action="store_false", default=True,
+                    help="disable the geometric top-down grasp fallback")
     ap.add_argument("--mask", default=None,
                     help="binary mask PNG (white = allowed region). Use this "
                          "for objects YOLO cannot name (custom detector / SAM / "
@@ -691,22 +805,59 @@ def main():
                     if person_mask is not None:
                         m = m & ~person_mask
                     union |= m
-                seg_count = len(seg_masks)
                 pad = 12
+                cands = []
                 for i, m in enumerate(seg_masks):
                     if person_mask is not None:
                         m = m & ~person_mask
-                    ys, xs = np.nonzero(m)
+                    if not m.any():
+                        continue
+                    body = make_body_mask(m, args.body_open)
+                    fp = footprint_from_mask(body, depth, K, z_fallback=med)
+                    ys, xs = np.nonzero(body)
                     if not xs.size:
                         continue
                     bbox = (max(0, int(xs.min()) - pad),
                             max(0, int(ys.min()) - pad),
                             min(lr.shape[1], int(xs.max()) + pad + 1),
                             min(lr.shape[0], int(ys.max()) + pad + 1))
-                    seg_targets.append((m, bbox, i))
+                    cands.append((body, bbox, i, fp))
+
+                # A thin segment touching a larger one is a protrusion
+                # (antenna, cable, handle): skip it so HGGD cannot pick it.
+                protrusion = set()
+                for a, (ba, _bb, _ia, fpa) in enumerate(cands):
+                    if fpa is None:
+                        continue
+                    thick = mask_thickness_m(ba, fpa["z_mm"], K)
+                    thin_measure = min(fpa["width"], thick)
+                    if thin_measure >= args.thin_width:
+                        continue
+                    da = cv2.dilate(ba.astype(np.uint8),
+                                    np.ones((7, 7), np.uint8)).astype(bool)
+                    for b, (bb, _b2, _ib, _fpb) in enumerate(cands):
+                        if a == b or bb.sum() <= ba.sum():
+                            continue
+                        if (da & bb).any():
+                            protrusion.add(a)
+                            break
+                thin = 0
+                for a, (body, bbox, i, fp) in enumerate(cands):
+                    if a in protrusion:
+                        thin += 1
+                        continue
+                    if fp is not None and fp["width"] < args.min_width:
+                        thin += 1
+                        continue
+                    seg_targets.append((body, bbox, i, fp))
+                if thin:
+                    print(f"  skipped {thin} thin/protrusion segment(s)")
+                seg_count = len(seg_targets)
                 suppress = ~union
                 outline = union
-                mask_label = f"class-agnostic: {len(seg_masks)} segments"
+                mask_label = f"class-agnostic: {len(seg_targets)} object(s)"
+                if thin:
+                    mask_label += f", {thin} thin part(s) ignored"
                 ys, xs = np.nonzero(union)
                 roi = (max(0, int(xs.min()) - pad),
                        max(0, int(ys.min()) - pad),
@@ -717,8 +868,8 @@ def main():
                     [f"#{i}" for i in range(len(seg_masks))])
                 cv2.imwrite(os.path.join(args.out, "05_segments.jpg"), seg_img)
                 print(f"FastSAM: {time.time()-t0:.2f} s, "
-                      f"{raw_count} raw -> {len(seg_masks)} grouped "
-                      f"class-agnostic objects, "
+                      f"{raw_count} raw -> {len(seg_masks)} grouped, "
+                      f"{len(seg_targets)} kept, "
                       f"union {union.mean()*100:.1f}% of frame")
             else:
                 print("warning: FastSAM segments are all outside the ROI")
@@ -746,11 +897,12 @@ def main():
 
     model = HGGD(args.checkpoint, device=args.device)
     t0 = time.time()
-    if (args.segment_all and args.seg_mode == "per-mask" and seg_targets):
+    if (args.segment_all and args.seg_mode == "per-mask"):
         all2d, all6d = [], []
         st = {}
         best = None
-        for m, bbox, idx in seg_targets:
+        first_res = None
+        for m, bbox, idx, fp in seg_targets:
             s_suppress = ~m
             if person_mask is not None:
                 s_suppress = s_suppress | person_mask
@@ -762,12 +914,15 @@ def main():
                           z_min_mm=args.z_min, z_max_mm=args.z_max,
                           roi=bbox, ball_scale=args.ball_scale,
                           mask=s_suppress)
+            if first_res is None:
+                first_res = r
             for g in r["grasps2d"]:
                 g["segment"] = idx
                 g["roi"] = list(bbox)
             for g in r["grasps6d"]:
                 g["segment"] = idx
                 g["roi"] = list(bbox)
+                g["source"] = "hggd"
             all2d.extend(r["grasps2d"])
             all6d.extend(r["grasps6d"])
             for k in ("total2d", "no_depth", "z_range", "width",
@@ -777,22 +932,42 @@ def main():
                                   r["grasps6d"][0]["score"] >
                                   best["grasps6d"][0]["score"]):
                 best = r
+            if args.fallback_2d and fp is not None:
+                gg = geometric_grasp(fp, args.max_width, args.min_width)
+                if gg is not None:
+                    gg["segment"] = idx
+                    gg["roi"] = list(bbox)
+                    all6d.append(gg)
+                    print(f"  segment {idx}: geometric grasp "
+                          f"w={gg['width']*1000:.1f} mm "
+                          f"({fp['length']*1000:.1f} mm long)")
         all6d.sort(key=lambda g: g["score"], reverse=True)
         all6d = all6d[:args.topk]
-        if best is None:
-            # no 6D anywhere: fall back to the union run for the heat-map
-            res = model.run(lr, depth, K,
-                            model_size=(args.input_w, args.input_h),
-                            depth_scale=scale, center_num=args.center_num,
-                            topk=args.topk, max_width_m=args.max_width,
-                            min_width_m=args.min_width,
-                            z_min_mm=args.z_min, z_max_mm=args.z_max,
-                            roi=roi, ball_scale=args.ball_scale, mask=suppress)
+        base = best or first_res
+        if base is None:
+            # no segment at all: fall back to the union run for the heat-map
+            r = model.run(lr, depth, K,
+                          model_size=(args.input_w, args.input_h),
+                          depth_scale=scale, center_num=args.center_num,
+                          topk=args.topk, max_width_m=args.max_width,
+                          min_width_m=args.min_width,
+                          z_min_mm=args.z_min, z_max_mm=args.z_max,
+                          roi=roi, ball_scale=args.ball_scale, mask=suppress)
+            if args.segment_all and args.seg_mode == "per-mask":
+                # every segment was filtered as thin: keep the heat-map but
+                # do not resurrect the protrusion grasps from the union run
+                res = dict(grasps2d=[], grasps6d=[], loc_map=r["loc_map"],
+                           pts=r["pts"], uv=r["uv"], input=r["input"],
+                           roi=r["roi"], stats=r["stats"])
+                st = r["stats"]
+            else:
+                res = r
+                st = r["stats"]
         else:
             res = dict(grasps2d=all2d, grasps6d=all6d,
-                       loc_map=best["loc_map"], pts=best["pts"],
-                       uv=best["uv"], input=best["input"],
-                       roi=best["roi"], stats=st)
+                       loc_map=base["loc_map"], pts=base["pts"],
+                       uv=base["uv"], input=base["input"],
+                       roi=base["roi"], stats=st)
     else:
         res = model.run(lr, depth, K,
                         model_size=(args.input_w, args.input_h),
@@ -842,7 +1017,7 @@ def main():
                    grasps=[{k: g[k] for k in
                             ("translation", "rotation", "score", "width",
                              "theta", "gamma", "beta", "depth", "pixel",
-                             "segment", "roi")
+                             "segment", "roi", "source")
                              if k in g}
                            for g in res["grasps6d"]])
     with open(os.path.join(args.out, "grasps.json"), "w") as f:
