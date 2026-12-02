@@ -114,9 +114,15 @@ python3 depth/mono_fusion.py --live --web --profile fast
 
 ### 深度图范围
 
+默认 **0.2–1 m**，适合桌面近距离抓取：
+
 ```bash
---depth-min 200 --depth-max 3000
+--depth-min 200 --depth-max 1000
 ```
+
+网页右侧 **深度显示范围** 卡片可以在线修改（单位 m），并带预设
+`0.2–1 / 0.15–0.6 / 0.2–3`；改动只影响深度图伪彩色，不改变测量值。
+接口：`/api/depth_range?min=200&max=1000`（mm）。
 
 深度图换算：
 

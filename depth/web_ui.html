@@ -123,6 +123,21 @@ input[type=number],input[type=text]{background:#0d1117;color:var(--fg);border:1p
     </div>
 
     <div class="card">
+      <h2>深度显示范围</h2>
+      <div class="row"><span class="k">最近 (m)</span>
+        <span><input type="number" id="dMin" min="0" step="0.05" value="0.2"></span></div>
+      <div class="row"><span class="k">最远 (m)</span>
+        <span><input type="number" id="dMax" min="0" step="0.05" value="1.0"></span></div>
+      <div class="btns">
+        <button id="btnDepthApply" class="primary">应用</button>
+        <button class="mini preset" data-range="0.2,1.0">0.2–1 m</button>
+        <button class="mini preset" data-range="0.15,0.6">0.15–0.6</button>
+        <button class="mini preset" data-range="0.2,3.0">0.2–3</button>
+      </div>
+      <div class="muted" style="margin-top:6px">只影响深度图伪彩色，不改变测量和视差。</div>
+    </div>
+
+    <div class="card">
       <h2>点位</h2>
       <div class="pt"><span class="dot a"></span><div style="flex:1">
         <div class="row"><span class="k">A 像素</span><span class="v mono" id="aPix">-</span></div>
@@ -193,7 +208,7 @@ const state = {
   showMask: true,
   src: "refined",
   view: "dual",
-  depthRange: [200, 3000],
+  depthRange: [200, 1000],
 };
 
 function srcName() {
@@ -278,7 +293,33 @@ function updateLegend() {
   $("lgBot").textContent = `${fmt(lo / 1000, 1)} m`;
 }
 
+function syncDepthInputs() {
+  const [lo, hi] = state.depthRange;
+  // 不要在用户正在输入时覆盖输入框
+  if (document.activeElement !== $("dMin")) $("dMin").value = (lo / 1000).toFixed(2);
+  if (document.activeElement !== $("dMax")) $("dMax").value = (hi / 1000).toFixed(2);
+}
+
+async function applyDepthRange(loM, hiM) {
+  const loStr = String(loM).trim(), hiStr = String(hiM).trim();
+  const lo = Math.round(Number(loStr) * 1000);
+  const hi = Math.round(Number(hiStr) * 1000);
+  if (!loStr || !hiStr || !isFinite(lo) || !isFinite(hi) ||
+      lo < 0 || hi <= lo + 10) {
+    alert("请输入有效的范围：0 ≤ 最近 < 最远（单位 m）");
+    return;
+  }
+  const r = await api(`/api/depth_range?min=${lo}&max=${hi}`);
+  if (!r.ok) { alert(r.error || "设置失败"); return; }
+  state.depthRange = r.depth_range;
+  updateLegend();
+  syncDepthInputs();
+  // 冻结帧也要立刻换成新范围的颜色
+  setDepthSource(state.src);
+}
+
 function setDepthSource(src) {
+  state.src = src;
   const t = Date.now();
   depthImg.src = `/depth?source=${src}&t=${t}`;
   $("depthCap").textContent = `深度图 / ${src}`;
@@ -290,7 +331,7 @@ async function refreshStatus() {
     state.size = s.size || state.size;
     state.frozen = !!s.frozen;
     state.showMask = !!s.overlay;
-    if (s.depth_range) { state.depthRange = s.depth_range; updateLegend(); }
+    if (s.depth_range) { state.depthRange = s.depth_range; updateLegend(); syncDepthInputs(); }
     setViewBox();
     $("stStatus").textContent = s.frozen ? "冻结" : "运行";
     $("stStatus").className = s.frozen ? "warn" : "good";
@@ -473,6 +514,15 @@ $("btnMask").addEventListener("click", async () => {
   refreshStatus();
 });
 $("btnGrasp").addEventListener("click", runGrasp);
+$("btnDepthApply").addEventListener("click", () => {
+  applyDepthRange($("dMin").value, $("dMax").value);
+});
+document.querySelectorAll("button.preset").forEach((el) => {
+  el.addEventListener("click", () => {
+    const [lo, hi] = el.dataset.range.split(",");
+    applyDepthRange(lo, hi);
+  });
+});
 
 async function refreshSeg() {
   try {

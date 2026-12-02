@@ -491,9 +491,9 @@ def main():
     ap.add_argument("--device", default="cpu", help="YOLO 设备：cpu 或 0")
     ap.add_argument("--no-masks", action="store_true", help="网页默认不画分割掩码")
     ap.add_argument("--depth-min", type=float, default=200.0,
-                    help="深度图伪彩色下限 mm")
-    ap.add_argument("--depth-max", type=float, default=3000.0,
-                    help="深度图伪彩色上限 mm")
+                    help="深度图伪彩色下限 mm（默认 200 = 0.2 m）")
+    ap.add_argument("--depth-max", type=float, default=1000.0,
+                    help="深度图伪彩色上限 mm（默认 1000 = 1 m）")
     ap.add_argument("--port", type=int, default=8080, help="网页/MJPEG 端口")
     ap.add_argument("--quality", type=int, default=80, help="MJPEG 画质 1-100")
     ap.add_argument("--record", default="", help="可选：同时录制 mp4")

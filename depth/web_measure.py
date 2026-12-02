@@ -27,6 +27,7 @@
   /api/grasp_status 抓取检测进度 / 最高分抓取
   /api/freeze       ?on=1|0
   /api/overlay      ?on=1|0
+  /api/depth_range  ?min=&max=（mm，深度伪彩色范围）
 """
 import json
 import math
@@ -194,7 +195,7 @@ class FastSeg:
 class MeasureServer:
     def __init__(self, port=8080, yolo_path="", conf=0.35, imgsz=640,
                  device="cpu", yolo_every=4, overlay=True,
-                 depth_min=200.0, depth_max=3000.0, segmenter="yolo"):
+                 depth_min=200.0, depth_max=1000.0, segmenter="yolo"):
         self.port = int(port)
         self.html = _load_html()
         if segmenter == "fastsam":
@@ -206,6 +207,7 @@ class MeasureServer:
         self._overlay = bool(overlay)
         self._depth_min = float(depth_min)
         self._depth_max = max(float(depth_max), self._depth_min + 1.0)
+        self._range_gen = 0
         self._frozen = False
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -244,6 +246,31 @@ class MeasureServer:
     def set_overlay(self, on):
         with self._cond:
             self._overlay = bool(on)
+
+    def set_depth_range(self, lo=None, hi=None):
+        """Set the JET colour range (mm), re-encoding the current frame."""
+        try:
+            lo = float(lo) if lo is not None else self._depth_min
+            hi = float(hi) if hi is not None else self._depth_max
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "min/max must be numbers"}
+        if not (lo >= 0 and hi > lo):
+            return {"ok": False, "error": "require 0 <= min < max"}
+        if hi - lo < 10:
+            return {"ok": False, "error": "range must be at least 10 mm"}
+        with self._cond:
+            self._depth_min, self._depth_max = lo, hi
+            self._range_gen += 1
+            if self._Q is not None:
+                for key, disp in (("refined", self._d_refined),
+                                  ("stereo", self._d_stereo)):
+                    buf = self._encode_depth(disp, self._Q)
+                    if buf is not None:
+                        self._depth_jpeg[key] = buf
+                        self._depth_seq[key] += 1
+            self._cond.notify_all()
+            return {"ok": True,
+                    "depth_range": [self._depth_min, self._depth_max]}
 
     # ---------- 抓取检测 ----------
     def _depth_mm(self, disp, q):
@@ -383,9 +410,12 @@ class MeasureServer:
 
         img = self._annotate(left, seg)
         ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        with self._lock:
+            rng = (self._depth_min, self._depth_max)
+            gen = self._range_gen
         depth_jpg = {
-            "refined": self._encode_depth(dr, q),
-            "stereo": self._encode_depth(ds, q),
+            "refined": self._encode_depth(dr, q, rng),
+            "stereo": self._encode_depth(ds, q, rng),
         }
         with self._cond:
             self._left = left
@@ -401,13 +431,14 @@ class MeasureServer:
             if ok:
                 self._jpeg = jpg.tobytes()
                 self._seq += 1
-            for key, buf in depth_jpg.items():
-                if buf is not None:
-                    self._depth_jpeg[key] = buf
-                    self._depth_seq[key] += 1
+            if gen == self._range_gen:
+                for key, buf in depth_jpg.items():
+                    if buf is not None:
+                        self._depth_jpeg[key] = buf
+                        self._depth_seq[key] += 1
             self._cond.notify_all()
 
-    def _encode_depth(self, disp, q):
+    def _encode_depth(self, disp, q, depth_range=None):
         """视差 -> 深度(mm) -> JET 伪彩色 JPEG。"""
         if disp is None:
             return None
@@ -420,9 +451,11 @@ class MeasureServer:
         den = q32 * d + q33
         den = np.where(np.abs(den) < 1e-9, 1e-9, den)
         z = (q22 * d + q23) / den
-        span = self._depth_max - self._depth_min
+        lo, hi = depth_range if depth_range is not None else (
+            self._depth_min, self._depth_max)
+        span = hi - lo
         # 近红远蓝：z 越小 -> v 越大 -> JET 越红；z 越大 -> v 越小 -> 越蓝
-        v = np.clip((self._depth_max - z) / span * 255.0, 0, 255).astype(np.uint8)
+        v = np.clip((hi - z) / span * 255.0, 0, 255).astype(np.uint8)
         col = cv2.applyColorMap(v, cv2.COLORMAP_JET)
         col[disp <= 0] = (0, 0, 0)
         ok, buf = cv2.imencode(".jpg", col, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -748,6 +781,10 @@ class _Handler(BaseHTTPRequestHandler):
                 on = query.get("on", ["1"])[0].lower() not in ("0", "false", "no", "")
                 srv.set_overlay(on)
                 self._json({"ok": True, "overlay": on})
+            elif path == "/api/depth_range":
+                lo = query.get("min", [None])[0]
+                hi = query.get("max", [None])[0]
+                self._json(srv.set_depth_range(lo, hi))
             else:
                 self.send_error(404)
         except Exception as exc:  # noqa: BLE001
