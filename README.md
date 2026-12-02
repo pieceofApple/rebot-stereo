@@ -191,6 +191,7 @@ YOLO 只负责剔除 `person`。也可用 `--mask target_mask.png` 提供自定�
 cd ros2_ws
 source /opt/ros/jazzy/setup.bash
 colcon build --base-paths src third_party/reBotArmController_ROS2/src --symlink-install
+source install/setup.bash
 ros2 launch rebot_stereo_grasp grasp_bridge.launch.py
 ros2 service call /rebot_stereo_grasp/detect std_srvs/srv/Trigger
 ```
