@@ -175,8 +175,9 @@ open_margin   = 0.020
 
 - `gripper_close_mode:=force`（默认）：走到 `close_position`，靠 `max_effort`
   和 `stalled` 判断夹住；适合未知物体；
-- `gripper_close_mode:=position`：按 `width - 2*squeeze` 算目标位置；适合刚性
-  已知物体，需要标定。`gripper_close_squeeze` 是每侧过盈，默认 0.002 m。
+- `gripper_close_mode:=position`：按 `width - 2*squeeze - extra` 算目标位置；
+  适合刚性已知物体，需要标定。`gripper_close_squeeze` 是每侧过盈，默认
+  0.002 m；`gripper_width_extra` 可补偿 HGGD 宽度偏大（仿真用 0.003）。
 
 `stalled=true` 视为接触物体；`reached_goal=true` 且没有 stall 会打印警告，
 表示两指可能空闭。把 `fail_on_empty_close:=true` 可以让它直接失败。

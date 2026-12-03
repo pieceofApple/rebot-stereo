@@ -115,6 +115,7 @@ refine_at_pregrasp:=true
 ```text
 gripper_close_mode=position
 gripper_close_squeeze=0.0025   # 每侧，总过盈 5 mm
+gripper_width_extra=0.003      # 可选：补偿 HGGD/立体宽度偏大
 close_settle=0.4
 lift_settle=0.5
 ```

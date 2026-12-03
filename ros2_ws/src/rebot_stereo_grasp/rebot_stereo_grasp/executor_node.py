@@ -144,6 +144,7 @@ class GraspExecutor(Node):
         self.declare_parameter("gripper_open_margin", 0.02)
         self.declare_parameter("gripper_close_mode", "force")  # force | position
         self.declare_parameter("gripper_close_squeeze", 0.002)
+        self.declare_parameter("gripper_width_extra", 0.0)
         self.declare_parameter("gripper_max_effort", 1.0)
         self.declare_parameter("gripper_timeout", 6.0)
         self.declare_parameter("fail_on_empty_close", False)
@@ -669,12 +670,15 @@ class GraspExecutor(Node):
         mode = str(self._p("gripper_close_mode")).lower()
         if mode == "position":
             squeeze = float(self._p("gripper_close_squeeze"))
-            close_width = max(w_min, min(w_max, width - 2.0 * squeeze))
+            extra = float(self._p("gripper_width_extra"))
+            close_width = max(
+                w_min, min(w_max, width - 2.0 * squeeze - extra)
+            )
             close_pos = self._width_to_position(close_width)
             self._log(
                 "CLOSE",
-                "position mode: object %.1f mm - 2*%.1f mm squeeze -> %.1f mm -> motor %.3f rad"
-                % (width * 1000.0, squeeze * 1000.0,
+                "position mode: object %.1f mm - 2*%.1f mm squeeze - %.1f mm extra -> %.1f mm -> motor %.3f rad"
+                % (width * 1000.0, squeeze * 1000.0, extra * 1000.0,
                    close_width * 1000.0, close_pos),
             )
         else:
