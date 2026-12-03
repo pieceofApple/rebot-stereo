@@ -18,6 +18,9 @@ def generate_launch_description():
         DeclareLaunchArgument("roi", default_value="0.15,0.20,0.75,1.00"),
         DeclareLaunchArgument("max_width", default_value="0.09"),
         DeclareLaunchArgument("min_width", default_value="0.010"),
+        DeclareLaunchArgument("exclude_gripper", default_value="true"),
+        DeclareLaunchArgument("gripper_roi", default_value="0.50,0.68,1.00,1.00"),
+        DeclareLaunchArgument("drop_border", default_value="true"),
         DeclareLaunchArgument("hggd_python", default_value=""),
         DeclareLaunchArgument("hggd_script", default_value=""),
         DeclareLaunchArgument("tf_fallback_latest", default_value="true"),
@@ -53,6 +56,13 @@ def generate_launch_description():
                 ),
                 "min_width": ParameterValue(
                     LaunchConfiguration("min_width"), value_type=float
+                ),
+                "exclude_gripper": ParameterValue(
+                    LaunchConfiguration("exclude_gripper"), value_type=bool
+                ),
+                "gripper_roi": LaunchConfiguration("gripper_roi"),
+                "drop_border": ParameterValue(
+                    LaunchConfiguration("drop_border"), value_type=bool
                 ),
                 "hggd_python": LaunchConfiguration("hggd_python"),
                 "hggd_script": LaunchConfiguration("hggd_script"),

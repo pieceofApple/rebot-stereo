@@ -67,6 +67,12 @@ class GraspBridge(Node):
         self.declare_parameter("roi", "0.15,0.20,0.75,1.00")
         self.declare_parameter("max_width", 0.09)
         self.declare_parameter("min_width", 0.010)
+        # Wrist-mounted (eye-in-hand) camera: the gripper is fixed in the
+        # image.  Exclude it from class-agnostic segmentation and drop
+        # clipped border segments (gripper/background) before grasp ranking.
+        self.declare_parameter("exclude_gripper", True)
+        self.declare_parameter("gripper_roi", "0.50,0.68,1.00,1.00")
+        self.declare_parameter("drop_border", True)
         self.declare_parameter("hggd_script", "")
         self.declare_parameter("hggd_python", "")
         self.declare_parameter("hggd_timeout", 180.0)
@@ -216,6 +222,12 @@ class GraspBridge(Node):
             "--no-exclude-person",
             "--out", out_dir,
         ]
+        if bool(self._p("exclude_gripper")):
+            roi = str(self._p("gripper_roi") or "").strip()
+            if roi:
+                cmd += ["--exclude-roi", roi]
+        if bool(self._p("drop_border")):
+            cmd.append("--drop-border")
         proc = subprocess.run(
             cmd,
             cwd=str(root),

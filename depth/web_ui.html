@@ -191,6 +191,23 @@ input[type=number],input[type=text]{background:#0d1117;color:var(--fg);border:1p
         <button id="btnGrasp" class="primary">检测抓取</button>
       </div>
       <div id="graspInfo" class="muted">检测当前画面中得分最高的 6-DoF 抓取。</div>
+      <div class="btns" style="margin-top:10px">
+        <button id="btnGripper" class="on">屏蔽夹爪区域</button>
+      </div>
+      <div class="row"><span class="k">x0 / y0</span><span>
+        <input type="number" id="gx0" min="0" max="1" step="0.01" value="0.50" style="width:66px">
+        <input type="number" id="gy0" min="0" max="1" step="0.01" value="0.68" style="width:66px">
+      </span></div>
+      <div class="row"><span class="k">x1 / y1</span><span>
+        <input type="number" id="gx1" min="0" max="1" step="0.01" value="1.00" style="width:66px">
+        <input type="number" id="gy1" min="0" max="1" step="0.01" value="1.00" style="width:66px">
+      </span></div>
+      <div class="btns">
+        <button id="btnGripperApply" class="mini">应用区域</button>
+      </div>
+      <div class="muted" style="margin-top:6px">
+        腕部 eye-in-hand 相机中夹爪固定在画面右下角；该区域内的像素不参与分割和抓取。
+      </div>
     </div>
   </aside>
 </main>
@@ -269,6 +286,22 @@ async function runGrasp() {
   pollGrasp();
 }
 
+async function setGripperExclude(on) {
+  const r = await api(`/api/exclude?on=${on ? 1 : 0}`);
+  if (!r.ok) { alert(r.error || "设置失败"); return; }
+  await refreshStatus();
+}
+
+async function applyGripperRoi() {
+  const vals = ["gx0", "gy0", "gx1", "gy1"].map((id) => parseFloat($(id).value));
+  if (vals.some((v) => !isFinite(v))) {
+    alert("请输入 0–1 之间的数字"); return;
+  }
+  const r = await api(`/api/exclude?roi=${vals.join(",")}`);
+  if (!r.ok) { alert(r.error || "设置失败"); return; }
+  await refreshStatus();
+}
+
 function setViewBox() {
   const [w, h] = state.size;
   const box = `0 0 ${w} ${h}`;
@@ -341,6 +374,15 @@ async function refreshStatus() {
     $("btnFreeze").textContent = s.frozen ? "恢复画面" : "冻结画面";
     $("btnFreeze").classList.toggle("on", !!s.frozen);
     $("btnMask").classList.toggle("on", !!s.overlay);
+    if (s.gripper_roi) {
+      const [x0, y0, x1, y1] = s.gripper_roi;
+      for (const [id, v] of [["gx0", x0], ["gy0", y0],
+                             ["gx1", x1], ["gy1", y1]]) {
+        if (document.activeElement !== $(id)) $(id).value = Number(v).toFixed(2);
+      }
+    }
+    $("btnGripper").classList.toggle("on", !!s.exclude_gripper);
+    $("btnGripper").textContent = s.exclude_gripper ? "屏蔽夹爪区域" : "夹爪区域已关闭";
   } catch (e) {
     $("stStatus").textContent = "断开";
     $("stStatus").className = "err";
@@ -514,6 +556,10 @@ $("btnMask").addEventListener("click", async () => {
   refreshStatus();
 });
 $("btnGrasp").addEventListener("click", runGrasp);
+$("btnGripper").addEventListener("click", async () => {
+  await setGripperExclude(!($("btnGripper").classList.contains("on")));
+});
+$("btnGripperApply").addEventListener("click", applyGripperRoi);
 $("btnDepthApply").addEventListener("click", () => {
   applyDepthRange($("dMin").value, $("dMax").value);
 });

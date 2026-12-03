@@ -47,6 +47,12 @@ import numpy as np
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(BASE, ".."))
 GRASP_SCRIPT = os.path.join(ROOT, "tools", "hggd", "stereo_hggd.py")
+# The B601-DM camera is wrist-mounted (eye-in-hand), so the gripper is
+# rigidly fixed in the image.  It enters from the lower-right corner; this
+# region is excluded from segmentation/grasp so the detector does not pick
+# the robot's own jaw as the best "object".  Normalised x0,y0,x1,y1 and
+# adjustable from the web UI (/api/exclude).
+DEFAULT_GRIPPER_ROI = (0.50, 0.68, 1.0, 1.0)
 COLORS = [
     ((80, 220, 120), "#50dc78"),
     ((255, 180, 60), "#ffb43c"),
@@ -195,7 +201,9 @@ class FastSeg:
 class MeasureServer:
     def __init__(self, port=8080, yolo_path="", conf=0.35, imgsz=640,
                  device="cpu", yolo_every=4, overlay=True,
-                 depth_min=200.0, depth_max=1000.0, segmenter="yolo"):
+                 depth_min=200.0, depth_max=1000.0, segmenter="yolo",
+                 exclude_gripper=True, gripper_roi=None,
+                 drop_border=True):
         self.port = int(port)
         self.html = _load_html()
         if segmenter == "fastsam":
@@ -205,6 +213,13 @@ class MeasureServer:
         else:
             self.yolo = YoloSeg(yolo_path, conf, imgsz, device, yolo_every)
         self._overlay = bool(overlay)
+        self._exclude_gripper = bool(exclude_gripper)
+        self._drop_border = bool(drop_border)
+        self._gripper_roi = tuple(float(v) for v in (
+            gripper_roi if gripper_roi is not None
+            else DEFAULT_GRIPPER_ROI))
+        if len(self._gripper_roi) != 4:
+            self._gripper_roi = tuple(DEFAULT_GRIPPER_ROI)
         self._depth_min = float(depth_min)
         self._depth_max = max(float(depth_max), self._depth_min + 1.0)
         self._range_gen = 0
@@ -246,6 +261,62 @@ class MeasureServer:
     def set_overlay(self, on):
         with self._cond:
             self._overlay = bool(on)
+
+    def _gripper_px(self, shape):
+        """Gripper exclusion ROI in pixels for a frame shape."""
+        h, w = shape[:2]
+        x0, y0, x1, y1 = self._gripper_roi
+        if max(abs(v) for v in (x0, y0, x1, y1)) <= 1.0:
+            x0, y0, x1, y1 = x0 * w, y0 * h, x1 * w, y1 * h
+        x0, x1 = sorted((int(round(x0)), int(round(x1))))
+        y0, y1 = sorted((int(round(y0)), int(round(y1))))
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        return x0, y0, x1, y1
+
+    def set_exclude(self, on=None, roi=None):
+        """Toggle / move the gripper exclusion region.
+
+        ``roi`` is ``x0,y0,x1,y1`` either normalised (all values <= 1) or
+        pixels.  The values are stored as given and resolved per frame.
+        """
+        with self._cond:
+            if on is not None:
+                self._exclude_gripper = bool(on)
+            if roi is not None:
+                try:
+                    vals = [float(v) for v in roi]
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "roi must be 4 numbers"}
+                if len(vals) != 4:
+                    return {"ok": False, "error": "roi must be x0,y0,x1,y1"}
+                if max(abs(v) for v in vals) <= 1.0:
+                    x0, x1 = sorted((vals[0], vals[2]))
+                    y0, y1 = sorted((vals[1], vals[3]))
+                    if not (0.0 <= x0 < x1 <= 1.0 and
+                            0.0 <= y0 < y1 <= 1.0):
+                        return {"ok": False,
+                                "error": "normalised roi must be 0<=x0<x1<=1 "
+                                         "and 0<=y0<y1<=1"}
+                    self._gripper_roi = (x0, y0, x1, y1)
+                else:
+                    if self._left is None:
+                        return {"ok": False,
+                                "error": "no frame yet; use normalised roi"}
+                    h, w = self._left.shape[:2]
+                    x0, x1 = sorted((vals[0], vals[2]))
+                    y0, y1 = sorted((vals[1], vals[3]))
+                    x0, x1 = max(0.0, min(w, x0)), max(0.0, min(w, x1))
+                    y0, y1 = max(0.0, min(h, y0)), max(0.0, min(h, y1))
+                    if x1 - x0 < 8 or y1 - y0 < 8:
+                        return {"ok": False, "error": "roi too small"}
+                    self._gripper_roi = (x0 / w, y0 / h, x1 / w, y1 / h)
+            self._cond.notify_all()
+        self._refresh_jpeg()
+        with self._cond:
+            return {"ok": True,
+                    "exclude_gripper": self._exclude_gripper,
+                    "gripper_roi": list(self._gripper_roi)}
 
     def set_depth_range(self, lo=None, hi=None):
         """Set the JET colour range (mm), re-encoding the current frame."""
@@ -292,17 +363,22 @@ class MeasureServer:
                 q = self._Q.copy()
                 K = self._K.copy() if self._K is not None else None
                 frame_idx = self._frame_idx
+                gripper_roi = (tuple(self._gripper_roi)
+                               if self._exclude_gripper else None)
+                drop_border = self._drop_border
             if K is None:
                 return {"ok": False, "error": "no camera intrinsics yet"}
             self._grasp_running = True
             self._grasp_error = None
             self._grasp_result = None
             threading.Thread(target=self._run_grasp,
-                             args=(left, disp, q, K, frame_idx),
+                             args=(left, disp, q, K, frame_idx, gripper_roi,
+                                   drop_border),
                              daemon=True).start()
         return {"ok": True, "running": True}
 
-    def _run_grasp(self, left, disp, q, K, frame_idx):
+    def _run_grasp(self, left, disp, q, K, frame_idx, gripper_roi=None,
+                   drop_border=True):
         t0 = time.time()
         tmp = None
         try:
@@ -323,6 +399,11 @@ class MeasureServer:
                 "--segment-all", "--no-exclude-person",
                 "--out", out_dir,
             ]
+            if gripper_roi is not None:
+                cmd += ["--exclude-roi",
+                        "%.4f,%.4f,%.4f,%.4f" % gripper_roi]
+            if drop_border:
+                cmd.append("--drop-border")
             proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=180)
             if proc.returncode != 0:
@@ -330,6 +411,14 @@ class MeasureServer:
                 raise RuntimeError("grasp process failed:\n" + tail)
             with open(os.path.join(out_dir, "grasps.json")) as fp:
                 data = json.load(fp)
+            if os.environ.get("REBOT_GRASP_DEBUG"):
+                dst = os.path.join(ROOT, "depth", "output", "web_grasp")
+                os.makedirs(dst, exist_ok=True)
+                for name in ("02_heatmap.jpg", "03_grasps2d.jpg",
+                             "05_segments.jpg", "grasps.json"):
+                    src = os.path.join(out_dir, name)
+                    if os.path.exists(src):
+                        shutil.copy2(src, os.path.join(dst, name))
             grasps = data.get("grasps") or []
             top = grasps[0] if grasps else None
             with self._lock:
@@ -609,12 +698,34 @@ class MeasureServer:
                     0.52, (0, 255, 255), 1, cv2.LINE_AA)
         return out
 
+    @staticmethod
+    def _instance_in_rect(inst, rect):
+        """True when an instance's centre/bbox lies in an exclusion rect."""
+        if rect is None:
+            return False
+        x0, y0, x1, y1 = rect
+        cx, cy = inst.get("centroid", (0, 0))
+        if x0 <= cx < x1 and y0 <= cy < y1:
+            return True
+        bb = inst.get("bbox")
+        if bb and len(bb) == 4:
+            return (bb[0] >= x0 and bb[1] >= y0
+                    and bb[2] <= x1 and bb[3] <= y1)
+        return False
+
     def _annotate(self, left, seg):
         img = left.copy()
+        excl = self._gripper_px(img.shape) if self._exclude_gripper else None
+
+        def excluded(inst):
+            return self._instance_in_rect(inst, excl)
+
         if self._overlay and seg:
             ov = img.copy()
             drawn = []
             for inst in seg:
+                if excluded(inst):
+                    continue
                 poly = inst.get("poly")
                 if poly is None or len(poly) < 3:
                     continue
@@ -626,6 +737,8 @@ class MeasureServer:
             for pts, color in drawn:
                 cv2.polylines(img, [pts], True, color, 2, cv2.LINE_AA)
             for inst in seg:
+                if excluded(inst):
+                    continue
                 cx, cy = inst.get("centroid", [0, 0])
                 color = inst["color_bgr"]
                 cv2.drawMarker(img, (int(cx), int(cy)), color,
@@ -641,6 +754,13 @@ class MeasureServer:
                               (20, 20, 20), -1)
                 cv2.putText(img, label, (x + 3, y), cv2.FONT_HERSHEY_SIMPLEX,
                             0.5, color, 1, cv2.LINE_AA)
+        if self._overlay and excl is not None:
+            x0, y0, x1, y1 = excl
+            cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1),
+                          (0, 140, 255), 1, cv2.LINE_AA)
+            cv2.putText(img, "gripper excluded", (x0 + 4, y0 + 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1,
+                        cv2.LINE_AA)
         if self._frozen:
             cv2.putText(img, "FROZEN", (img.shape[1] - 110, 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 255), 2,
@@ -658,13 +778,23 @@ class MeasureServer:
                     "yolo": self.yolo.ok, "seg_count": len(self._seg),
                     "grasp_running": self._grasp_running,
                     "has_grasp": self._grasp is not None,
+                    "exclude_gripper": self._exclude_gripper,
+                    "drop_border": self._drop_border,
+                    "gripper_roi": list(self._gripper_roi),
                     "depth_range": [self._depth_min, self._depth_max]}
 
     def segments(self):
         with self._lock:
             seg = list(self._seg)
+            left = self._left
+            excl = (self._gripper_px(left.shape)
+                    if (left is not None and self._exclude_gripper) else None)
         out = []
+        hidden = 0
         for inst in seg:
+            if self._instance_in_rect(inst, excl):
+                hidden += 1
+                continue
             item = {"name": inst.get("name", "object"),
                     "conf": inst.get("conf", 0.0),
                     "color": inst.get("color", "#50dc78"),
@@ -675,7 +805,8 @@ class MeasureServer:
                 if inst.get(key) is not None:
                     item[key] = float(inst[key])
             out.append(item)
-        return {"ok": True, "instances": out, "count": len(out)}
+        return {"ok": True, "instances": out, "count": len(out),
+                "excluded": hidden}
 
     # ---------- 推流 ----------
     def snapshot(self):
@@ -781,6 +912,13 @@ class _Handler(BaseHTTPRequestHandler):
                 on = query.get("on", ["1"])[0].lower() not in ("0", "false", "no", "")
                 srv.set_overlay(on)
                 self._json({"ok": True, "overlay": on})
+            elif path == "/api/exclude":
+                on = query.get("on", [None])[0]
+                if on is not None:
+                    on = on.lower() not in ("0", "false", "no", "")
+                roi = query.get("roi", [None])[0]
+                self._json(srv.set_exclude(
+                    on=on, roi=(roi.split(",") if roi else None)))
             elif path == "/api/depth_range":
                 lo = query.get("min", [None])[0]
                 hi = query.get("max", [None])[0]

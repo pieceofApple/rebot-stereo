@@ -326,14 +326,43 @@ def fastsam_predict(rgb, model_path, conf=0.4, iou=0.9, imgsz=1024,
                conf=float(conf), iou=float(iou), verbose=False)[0]
 
 
+def touches_border(mask, border_px=2):
+    """True if a mask reaches the outer ``border_px`` pixels of the frame.
+
+    Robot hardware (the gripper/jaw, a wrist cable) enters the eye-in-hand
+    image from the frame edge and is therefore clipped by the border.  A
+    target object sitting on the table is normally fully inside the frame,
+    so this is a cheap and class-agnostic way to reject the gripper.
+    """
+    if mask is None or not mask.any():
+        return False
+    k = max(1, int(border_px))
+    return bool(mask[:k, :].any() or mask[-k:, :].any()
+                or mask[:, :k].any() or mask[:, -k:].any())
+
+
+def exclusion_mask(shape, rois):
+    """Union of ``x0,y0,x1,y1`` exclusion rectangles (pixels or 0-1)."""
+    h, w = shape
+    out = np.zeros((h, w), bool)
+    for spec in rois or ():
+        x0, y0, x1, y1 = parse_roi(spec, w, h)
+        out[y0:y1, x0:x1] = True
+    return out
+
+
 def segment_all_masks(res, shape, roi, min_area=0.002, max_area=0.55,
-                      drop_largest=None):
+                      drop_largest=None, exclude=None, drop_border=False,
+                      border_px=2):
     """Extract ROI-restricted class-agnostic masks from a FastSAM result.
 
     ``min_area`` / ``max_area`` are fractions of the ROI area.  Large
     masks are usually the table or the background, so ``drop_largest``
     (a fraction) drops any mask bigger than that before building the
-    union.  Returns ``(union, masks)``; ``masks`` is a list of bool arrays.
+    union.  ``exclude`` (bool mask) removes pixels that must never be
+    grasped (e.g. the robot gripper); ``drop_border`` rejects masks that
+    are clipped by the frame edge.  Returns ``(union, masks)``; ``masks``
+    is a list of bool arrays.
     """
     if res is None or getattr(res, "masks", None) is None:
         return None, []
@@ -349,8 +378,12 @@ def segment_all_masks(res, shape, roi, min_area=0.002, max_area=0.55,
     for raw in data:
         m = cv2.resize(raw.astype(np.float32), (w, h),
                        interpolation=cv2.INTER_NEAREST) > 0.5
+        if exclude is not None:
+            m = m & ~exclude
         area = float(m.sum())
         if area <= 0:
+            continue
+        if drop_border and touches_border(m, border_px):
             continue
         inter = float((m & roi_mask).sum())
         if inter < 0.5 * area:          # mostly outside the tabletop ROI
@@ -662,6 +695,16 @@ def main():
                     help="merge touching segment fragments within this many px")
     ap.add_argument("--seg-color", type=float, default=32.0,
                     help="max mean-Lab distance for merging adjacent fragments")
+    ap.add_argument("--exclude-roi", action="append", default=None,
+                    help="exclude x0,y0,x1,y1 (normalised 0-1 or pixels) "
+                         "from the class-agnostic masks; e.g. the robot "
+                         "gripper. Repeatable. Excluded pixels are removed "
+                         "from every segment and from the union.")
+    ap.add_argument("--drop-border", action="store_true",
+                    help="drop segments clipped by the image border; robot "
+                         "hardware / the gripper usually enters from an edge")
+    ap.add_argument("--border-px", type=int, default=2,
+                    help="border band width in px for --drop-border")
     ap.add_argument("--body-open", type=int, default=15,
                     help="morphological opening (px) to drop thin protrusions "
                          "(antenna/cable) before HGGD; 0 disables")
@@ -765,6 +808,13 @@ def main():
     print(f"model depth scale x{scale:.2f} (so median -> {med*scale:.0f} mm)")
 
     base_roi = roi
+    exclude = None
+    if args.exclude_roi:
+        exclude = exclusion_mask(lr.shape[:2], args.exclude_roi)
+        if exclude.any():
+            print(f"exclude ROI: {exclude.mean()*100:.1f}% of frame")
+        else:
+            exclude = None
     person_mask = None
     target_mask = None
     yolo_res = None
@@ -787,15 +837,24 @@ def main():
             roi = target_roi
 
     # suppression mask: zero the heat-map outside the chosen target, and
-    # always remove the operator.  This makes a cluttered desk behave like
-    # the "single object on a blank table" case HGGD was trained for.
-    suppress = person_mask
+    # always remove the operator / robot gripper.  This makes a cluttered
+    # desk behave like the "single object on a blank table" case HGGD was
+    # trained for.
+    suppress = None if exclude is None else exclude.copy()
+    if person_mask is not None:
+        suppress = (person_mask if suppress is None
+                    else (suppress | person_mask))
     outline = person_mask
     mask_label = "person excluded" if person_mask is not None else None
+    if exclude is not None:
+        mask_label = (mask_label + ", gripper excluded" if mask_label
+                      else "gripper excluded")
     if target_mask is not None:
         suppress = ~target_mask
         if person_mask is not None:
             suppress = suppress | person_mask
+        if exclude is not None:
+            suppress = suppress | exclude
         outline = target_mask
         mask_label = f"target: {args.target}"
     seg_targets = []
@@ -807,96 +866,110 @@ def main():
             seg_res, lr.shape[:2], base_roi,
             min_area=args.seg_min_area, max_area=args.seg_max_area,
             drop_largest=(None if args.seg_drop_largest <= 0
-                          else args.seg_drop_largest))
+                          else args.seg_drop_largest),
+            exclude=exclude, drop_border=args.drop_border,
+            border_px=args.border_px)
         if union is not None:
             if person_mask is not None:
                 union = union & ~person_mask
             if union.any():
                 raw_count = len(seg_masks)
-                seg_masks = group_segments(seg_masks, lr,
-                                           gap_px=args.seg_gap,
-                                           color_thresh=args.seg_color)
-                union = np.zeros_like(union)
-                for m in seg_masks:
-                    if person_mask is not None:
-                        m = m & ~person_mask
-                    union |= m
-                pad = 12
-                cands = []
-                for i, m in enumerate(seg_masks):
+                grouped = group_segments(seg_masks, lr,
+                                         gap_px=args.seg_gap,
+                                         color_thresh=args.seg_color)
+                # Grouping can re-join pixels: re-apply the gripper
+                # exclusion and the border rule to the merged masks.
+                seg_masks = []
+                for m in grouped:
+                    if exclude is not None:
+                        m = m & ~exclude
                     if person_mask is not None:
                         m = m & ~person_mask
                     if not m.any():
                         continue
-                    body = make_body_mask(m, args.body_open)
-                    fp = footprint_from_mask(body, depth, K, z_fallback=med)
-                    ys, xs = np.nonzero(body)
-                    if not xs.size:
+                    if args.drop_border and touches_border(
+                            m, args.border_px):
                         continue
-                    bbox = (max(0, int(xs.min()) - pad),
-                            max(0, int(ys.min()) - pad),
-                            min(lr.shape[1], int(xs.max()) + pad + 1),
-                            min(lr.shape[0], int(ys.max()) + pad + 1))
-                    cands.append((body, bbox, i, fp))
+                    seg_masks.append(m)
+                if seg_masks:
+                    union = np.zeros_like(union)
+                    for m in seg_masks:
+                        union |= m
+                else:
+                    union = None
+        if union is not None and union.any():
+            pad = 12
+            cands = []
+            for i, m in enumerate(seg_masks):
+                body = make_body_mask(m, args.body_open)
+                fp = footprint_from_mask(body, depth, K, z_fallback=med)
+                ys, xs = np.nonzero(body)
+                if not xs.size:
+                    continue
+                bbox = (max(0, int(xs.min()) - pad),
+                        max(0, int(ys.min()) - pad),
+                        min(lr.shape[1], int(xs.max()) + pad + 1),
+                        min(lr.shape[0], int(ys.max()) + pad + 1))
+                cands.append((body, bbox, i, fp))
 
-                # A thin segment touching a larger one is a protrusion
-                # (antenna, cable, handle): skip it so HGGD cannot pick it.
-                protrusion = set()
-                for a, (ba, _bb, _ia, fpa) in enumerate(cands):
-                    if fpa is None:
+            # A thin segment touching a larger one is a protrusion
+            # (antenna, cable, handle): skip it so HGGD cannot pick it.
+            protrusion = set()
+            for a, (ba, _bb, _ia, fpa) in enumerate(cands):
+                if fpa is None:
+                    continue
+                thick = mask_thickness_m(ba, fpa["z_mm"], K)
+                thin_measure = min(fpa["width"], thick)
+                if thin_measure >= args.thin_width:
+                    continue
+                da = cv2.dilate(ba.astype(np.uint8),
+                                np.ones((7, 7), np.uint8)).astype(bool)
+                for b, (bb, _b2, _ib, _fpb) in enumerate(cands):
+                    if a == b or bb.sum() <= ba.sum():
                         continue
-                    thick = mask_thickness_m(ba, fpa["z_mm"], K)
-                    thin_measure = min(fpa["width"], thick)
-                    if thin_measure >= args.thin_width:
-                        continue
-                    da = cv2.dilate(ba.astype(np.uint8),
-                                    np.ones((7, 7), np.uint8)).astype(bool)
-                    for b, (bb, _b2, _ib, _fpb) in enumerate(cands):
-                        if a == b or bb.sum() <= ba.sum():
-                            continue
-                        if (da & bb).any():
-                            protrusion.add(a)
-                            break
-                thin = 0
-                for a, (body, bbox, i, fp) in enumerate(cands):
-                    if a in protrusion:
-                        thin += 1
-                        continue
-                    if fp is not None and fp["width"] < args.min_width:
-                        thin += 1
-                        continue
-                    seg_targets.append((body, bbox, i, fp))
-                if thin:
-                    print(f"  skipped {thin} thin/protrusion segment(s)")
-                seg_count = len(seg_targets)
-                suppress = ~union
-                outline = union
-                mask_label = f"class-agnostic: {len(seg_targets)} object(s)"
-                if thin:
-                    mask_label += f", {thin} thin part(s) ignored"
-                ys, xs = np.nonzero(union)
-                roi = (max(0, int(xs.min()) - pad),
-                       max(0, int(ys.min()) - pad),
-                       min(lr.shape[1], int(xs.max()) + pad + 1),
-                       min(lr.shape[0], int(ys.max()) + pad + 1))
-                seg_img = draw_segments(
-                    lr, seg_masks,
-                    [f"#{i}" for i in range(len(seg_masks))])
-                cv2.imwrite(os.path.join(args.out, "05_segments.jpg"), seg_img)
-                print(f"FastSAM: {time.time()-t0:.2f} s, "
-                      f"{raw_count} raw -> {len(seg_masks)} grouped, "
-                      f"{len(seg_targets)} kept, "
-                      f"union {union.mean()*100:.1f}% of frame")
-            else:
-                print("warning: FastSAM segments are all outside the ROI")
+                    if (da & bb).any():
+                        protrusion.add(a)
+                        break
+            thin = 0
+            for a, (body, bbox, i, fp) in enumerate(cands):
+                if a in protrusion:
+                    thin += 1
+                    continue
+                if fp is not None and fp["width"] < args.min_width:
+                    thin += 1
+                    continue
+                seg_targets.append((body, bbox, i, fp))
+            if thin:
+                print(f"  skipped {thin} thin/protrusion segment(s)")
+            seg_count = len(seg_targets)
+            suppress = ~union
+            outline = union
+            mask_label = f"class-agnostic: {len(seg_targets)} object(s)"
+            if thin:
+                mask_label += f", {thin} thin part(s) ignored"
+            ys, xs = np.nonzero(union)
+            roi = (max(0, int(xs.min()) - pad),
+                   max(0, int(ys.min()) - pad),
+                   min(lr.shape[1], int(xs.max()) + pad + 1),
+                   min(lr.shape[0], int(ys.max()) + pad + 1))
+            seg_img = draw_segments(
+                lr, seg_masks,
+                [f"#{i}" for i in range(len(seg_masks))])
+            cv2.imwrite(os.path.join(args.out, "05_segments.jpg"), seg_img)
+            print(f"FastSAM: {time.time()-t0:.2f} s, "
+                  f"{raw_count} raw -> {len(seg_masks)} grouped, "
+                  f"{len(seg_targets)} kept, "
+                  f"union {union.mean()*100:.1f}% of frame")
         else:
-            print("warning: FastSAM produced no usable segments")
+            print("warning: FastSAM segments are all outside the ROI")
     if args.mask:
         m = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
         if m is None:
             raise SystemExit(f"cannot read --mask {args.mask}")
         m = cv2.resize(m, (lr.shape[1], lr.shape[0]),
                        interpolation=cv2.INTER_NEAREST) > 127
+        if exclude is not None:
+            m = m & ~exclude
         if not m.any():
             raise SystemExit(f"--mask {args.mask} is empty")
         suppress = ~m

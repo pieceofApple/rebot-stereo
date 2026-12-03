@@ -481,6 +481,15 @@ def main():
     ap.add_argument("--segmenter", default="yolo",
                     choices=("yolo", "fastsam", "none"),
                     help="网页分割后端：fastsam = 类无关全分割（未知物体）")
+    ap.add_argument("--no-exclude-gripper", dest="exclude_gripper",
+                    action="store_false", default=True,
+                    help="web 抓取检测时不要屏蔽腕部夹爪区域（默认屏蔽）")
+    ap.add_argument("--gripper-roi", default="0.50,0.68,1.00,1.00",
+                    help="夹爪排除区域 x0,y0,x1,y1（归一化 0-1 或像素）；"
+                         "腕部 eye-in-hand 相机中夹爪固定在画面右下角")
+    ap.add_argument("--no-drop-border", dest="drop_border",
+                    action="store_false", default=True,
+                    help="不要丢弃接触画面边缘的分割（默认丢弃：夹爪/背景/被裁物体）")
     ap.add_argument("--fastsam", default=os.path.join(
         BASE, "..", "yolo", "FastSAM-s.pt"),
         help="FastSAM 权重路径（--segmenter fastsam）")
@@ -573,6 +582,14 @@ def main():
         server = None
         m_cache = None
         frame_idx = 0
+        gripper_roi = None
+        if args.gripper_roi:
+            try:
+                gripper_roi = [float(v) for v in args.gripper_roi.split(",")]
+            except ValueError:
+                raise SystemExit("--gripper-roi expects x0,y0,x1,y1")
+            if len(gripper_roi) != 4:
+                raise SystemExit("--gripper-roi expects x0,y0,x1,y1")
         if args.web:
             from web_measure import MeasureServer
             server = MeasureServer(
@@ -582,7 +599,10 @@ def main():
                 conf=args.conf, imgsz=args.imgsz, device=args.device,
                 yolo_every=args.yolo_every, overlay=not args.no_masks,
                 depth_min=args.depth_min, depth_max=args.depth_max,
-                segmenter=args.segmenter)
+                segmenter=args.segmenter,
+                exclude_gripper=args.exclude_gripper,
+                gripper_roi=gripper_roi,
+                drop_border=args.drop_border)
             server.start()
             print("web UI: http://<本机IP>:%d/  (Ctrl+C 退出)" % args.port,
                   flush=True)
