@@ -203,7 +203,10 @@ ros2 service call /rebot_stereo_grasp/execute std_srvs/srv/Trigger
 输出 `base_link` 下的 `/rebot_stereo_grasp/target_pose` 和 `/rebot_stereo_grasp/width`；
 `grasp_executor` 负责 `OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT`，调用
 `/rebotarm/move_to_pose` 和 `/rebotarm/gripper/command`。
-手眼标定、碰撞、夹爪宽度标定和 Visual Servo 仍待接入，详见
+`motion_backend:=moveit` 时改用 MoveIt `compute_ik → plan → execute`，
+复用 `rebot-mujoco` 的运动策略（PlanningScene、attach/detach、预抓取视觉复测），
+见 [`docs/rebot_mujoco_motion_reuse.md`](docs/rebot_mujoco_motion_reuse.md)。
+手眼标定、夹爪宽度标定和 place/stack 仍待接入，详见
 [`ros2_ws/README.md`](ros2_ws/README.md)。
 
 ## 精度与限制

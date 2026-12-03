@@ -47,6 +47,11 @@ from .geometry import (
     pose_to_matrix,
 )
 
+try:
+    from .moveit_backend import MoveItBackend
+except ImportError:  # pragma: no cover - moveit_msgs not installed
+    MoveItBackend = None
+
 
 def _fmt(v) -> str:
     return "[" + ", ".join("%+.4f" % float(x) for x in v) + "]"
@@ -95,10 +100,41 @@ class GraspExecutor(Node):
         self.declare_parameter("workspace_max", [1.0, 1.0, 1.5])
 
         # motion
+        self.declare_parameter("motion_backend", "driver")  # driver | moveit
         self.declare_parameter("move_duration", 4.0)
         self.declare_parameter("approach_duration", 3.0)
         self.declare_parameter("lift_duration", 3.0)
         self.declare_parameter("motion_timeout", 20.0)
+
+        # MoveIt 2 backend (ported from rebot-mujoco/stereo_pick_node)
+        self.declare_parameter("moveit_group", "arm")
+        self.declare_parameter("moveit_ik_link", "gripper_tcp")
+        self.declare_parameter(
+            "moveit_joint_names",
+            ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
+        )
+        self.declare_parameter("moveit_pipeline", "ompl")
+        self.declare_parameter("moveit_planner", "RRTConnect")
+        self.declare_parameter("moveit_planning_time", 8.0)
+        self.declare_parameter("moveit_planning_attempts", 5)
+        self.declare_parameter("moveit_velocity_scaling", 0.5)
+        self.declare_parameter("moveit_acceleration_scaling", 0.3)
+        self.declare_parameter("moveit_joint_tolerance", 0.02)
+        self.declare_parameter("moveit_ik_timeout", 3.0)
+        self.declare_parameter("moveit_action_timeout", 60.0)
+        self.declare_parameter("moveit_scene_timeout", 10.0)
+        self.declare_parameter("use_planning_scene", True)
+        self.declare_parameter("table_center", [0.28, 0.0, 0.01])
+        self.declare_parameter("table_dimensions", [0.70, 0.70, 0.02])
+        self.declare_parameter("object_height", 0.05)
+        self.declare_parameter(
+            "moveit_touch_links",
+            ["end_link", "gripper_tcp", "finger_left_link", "finger_right_link"],
+        )
+        self.declare_parameter(
+            "moveit_table_touch_links", ["base_link", "link1"]
+        )
+        self.declare_parameter("detach_after_lift", True)
 
         # gripper
         self.declare_parameter("gripper_open_position", -5.0)
@@ -111,6 +147,18 @@ class GraspExecutor(Node):
         self.declare_parameter("gripper_max_effort", 1.0)
         self.declare_parameter("gripper_timeout", 6.0)
         self.declare_parameter("fail_on_empty_close", False)
+        self.declare_parameter("close_settle", 0.4)
+        self.declare_parameter("lift_settle", 0.5)
+
+        # Visual servo at the pre-grasp pose (ported from rebot-mujoco).
+        # Disabled by default: HGGD close-up performance must be checked first.
+        self.declare_parameter("refine_at_pregrasp", False)
+        self.declare_parameter("refine_settle", 0.5)
+        self.declare_parameter("refine_timeout", 25.0)
+        self.declare_parameter("refine_max_xy", 0.012)
+        self.declare_parameter("refine_max_z", 0.008)
+        self.declare_parameter("refine_reject_xy", 0.015)
+        self.declare_parameter("refine_reject_z", 0.012)
         self.declare_parameter("gripper_state_topic", "/rebotarm/gripper/state")
         self.declare_parameter("verify_delay", 0.6)
         self.declare_parameter("verify_position_epsilon", 0.10)
@@ -180,9 +228,18 @@ class GraspExecutor(Node):
             callback_group=self._cb,
         )
 
+        self._moveit = None
+        if str(self._p("motion_backend")).lower() == "moveit":
+            if MoveItBackend is None:
+                raise RuntimeError(
+                    "motion_backend=moveit but moveit_msgs is not installed"
+                )
+            self._moveit = MoveItBackend(self, self._p)
+
         self.get_logger().info(
-            "[EXEC] ready dry_run=%s auto_detect=%s base=%s move=%s gripper=%s"
-            % (self._p("dry_run"), self._p("auto_detect"), self._p("base_frame"),
+            "[EXEC] ready dry_run=%s backend=%s auto_detect=%s base=%s move=%s gripper=%s"
+            % (self._p("dry_run"), self._p("motion_backend"),
+               self._p("auto_detect"), self._p("base_frame"),
                self._p("move_action"), self._p("gripper_action"))
         )
 
@@ -254,6 +311,10 @@ class GraspExecutor(Node):
         )
         if self._p("dry_run"):
             self._log(label, "DRY-RUN: not sending MoveToPose")
+            return
+        if self._moveit is not None:
+            self._log(label, "MoveIt backend: planning and executing")
+            self._moveit.plan_and_execute(label, T)
             return
         if self._move_client is None:
             raise RuntimeError(
@@ -454,6 +515,80 @@ class GraspExecutor(Node):
         else:
             self._log("VERIFY", "gripper still holds an object after lift")
 
+    def _refine_target(self, frames, width: float):
+        """Re-detect from the pre-grasp pose and clamp the correction.
+
+        This is the real-arm version of rebot-mujoco's visual servo step:
+        the arm has stopped close to the object, so a fresh HGGD frame removes
+        the survey-pose bias.  Translation only; the original orientation is
+        kept so the approach axis does not change mid-motion.
+        """
+        before = self._pose_time
+        self._log("REFINE", "re-detect from pre-grasp")
+        try:
+            result = self._call_trigger(
+                self._detect_client, "refine",
+                timeout=float(self._p("refine_timeout")),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._warn("REFINE", "detect failed: %s" % exc)
+            return frames
+        if not result.success:
+            self._warn("REFINE", "detect failed: %s" % result.message)
+            return frames
+
+        deadline = time.monotonic() + 5.0
+        while self._pose_time <= before and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if self._pose_time <= before:
+            self._warn("REFINE", "no new target pose after detect")
+            return frames
+
+        old = frames["grasp"][:3, 3].copy()
+        new = np.array([
+            self._pose.pose.position.x,
+            self._pose.pose.position.y,
+            self._pose.pose.position.z,
+        ], dtype=np.float64)
+        delta = new - old
+        reject_xy = float(self._p("refine_reject_xy"))
+        reject_z = float(self._p("refine_reject_z"))
+        if np.linalg.norm(delta[:2]) > reject_xy or abs(delta[2]) > reject_z:
+            self._warn(
+                "REFINE",
+                "correction rejected: delta=%s (limits xy=%.1f mm z=%.1f mm)"
+                % (_fmt(delta * 1000.0), reject_xy * 1000.0,
+                   reject_z * 1000.0),
+            )
+            return frames
+
+        limit = np.array([
+            float(self._p("refine_max_xy")),
+            float(self._p("refine_max_xy")),
+            float(self._p("refine_max_z")),
+        ])
+        applied = np.clip(delta, -limit, limit)
+        refined = old + applied
+        self._log(
+            "REFINE",
+            "old=%s new=%s applied=%s"
+            % (_fmt(old), _fmt(new), _fmt(applied)),
+        )
+
+        from geometry_msgs.msg import PoseStamped as _PoseStamped
+
+        pose = _PoseStamped()
+        pose.header = self._pose.header
+        pose.pose.position.x = float(refined[0])
+        pose.pose.position.y = float(refined[1])
+        pose.pose.position.z = float(refined[2])
+        qx, qy, qz, qw = matrix_to_quat(frames["grasp"][:3, :3])
+        pose.pose.orientation.x = qx
+        pose.pose.orientation.y = qy
+        pose.pose.orientation.z = qz
+        pose.pose.orientation.w = qw
+        return self._build_frames(pose, width)
+
     def _run_sequence(self):
         self._log("BEGIN", "dry_run=%s" % self._p("dry_run"))
 
@@ -504,6 +639,11 @@ class GraspExecutor(Node):
                 % (name, _fmt(T[:3, 3]), qx, qy, qz, qw),
             )
 
+        if self._moveit is not None and not self._p("dry_run"):
+            self._log("MOVEIT", "waiting for MoveIt services")
+            self._moveit.wait_ready()
+            self._moveit.setup_scene(frames["grasp"][:3, 3], width)
+
         open_width = min(w_max, width + float(self._p("gripper_open_margin")))
         open_pos = self._width_to_position(open_width)
         self._log(
@@ -518,6 +658,9 @@ class GraspExecutor(Node):
         self._send_move(
             frames["pre"], float(self._p("move_duration")), "PRE_GRASP"
         )
+        if self._p("refine_at_pregrasp") and not self._p("dry_run"):
+            frames = self._refine_target(frames, width)
+            self._publish_debug(frames, self._pose.header.stamp)
         self._send_move(
             frames["end"], float(self._p("approach_duration")), "APPROACH"
         )
@@ -525,14 +668,14 @@ class GraspExecutor(Node):
         close_result = None
         mode = str(self._p("gripper_close_mode")).lower()
         if mode == "position":
-            close_width = max(0.0, width - float(self._p("gripper_close_squeeze")))
+            squeeze = float(self._p("gripper_close_squeeze"))
+            close_width = max(w_min, min(w_max, width - 2.0 * squeeze))
             close_pos = self._width_to_position(close_width)
             self._log(
                 "CLOSE",
-                "position mode: object %.1f mm - squeeze %.1f mm -> motor %.3f rad"
-                % (width * 1000.0,
-                   float(self._p("gripper_close_squeeze")) * 1000.0,
-                   close_pos),
+                "position mode: object %.1f mm - 2*%.1f mm squeeze -> %.1f mm -> motor %.3f rad"
+                % (width * 1000.0, squeeze * 1000.0,
+                   close_width * 1000.0, close_pos),
             )
         else:
             close_pos = float(self._p("gripper_close_position"))
@@ -566,9 +709,25 @@ class GraspExecutor(Node):
                     "raise/lower gripper_max_effort or check the motor",
                 )
 
+        if not self._p("dry_run"):
+            settle = max(0.0, float(self._p("close_settle")))
+            if settle > 0.0:
+                self._log("CLOSE", "settle %.2fs before lift" % settle)
+                time.sleep(settle)
+        if self._moveit is not None and not self._p("dry_run"):
+            self._moveit.attach_object(frames["grasp"][:3, 3], width)
+
         self._send_move(
             frames["lift"], float(self._p("lift_duration")), "LIFT"
         )
+        if not self._p("dry_run"):
+            settle = max(0.0, float(self._p("lift_settle")))
+            if settle > 0.0:
+                self._log("LIFT", "settle %.2fs before verify" % settle)
+                time.sleep(settle)
+        if (self._moveit is not None and not self._p("dry_run")
+                and self._p("detach_after_lift")):
+            self._moveit.detach_object(frames["grasp"][:3, 3])
         if not self._p("dry_run"):
             self._verify_after_lift(close_pos)
 

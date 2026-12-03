@@ -29,6 +29,13 @@ def generate_launch_description():
         DeclareLaunchArgument("gripper_open_margin", default_value="0.02"),
         DeclareLaunchArgument("gripper_close_mode", default_value="force"),
         DeclareLaunchArgument("gripper_max_effort", default_value="1.0"),
+        DeclareLaunchArgument("motion_backend", default_value="driver"),
+        DeclareLaunchArgument("use_planning_scene", default_value="true"),
+        DeclareLaunchArgument("object_height", default_value="0.05"),
+        DeclareLaunchArgument("moveit_planning_time", default_value="8.0"),
+        DeclareLaunchArgument("moveit_velocity_scaling", default_value="0.5"),
+        DeclareLaunchArgument("moveit_acceleration_scaling", default_value="0.3"),
+        DeclareLaunchArgument("refine_at_pregrasp", default_value="false"),
     ]
 
     node = Node(
@@ -61,6 +68,13 @@ def generate_launch_description():
                 "gripper_open_margin": ParameterValue(LaunchConfiguration("gripper_open_margin"), value_type=float),
                 "gripper_close_mode": LaunchConfiguration("gripper_close_mode"),
                 "gripper_max_effort": ParameterValue(LaunchConfiguration("gripper_max_effort"), value_type=float),
+                "motion_backend": LaunchConfiguration("motion_backend"),
+                "use_planning_scene": ParameterValue(LaunchConfiguration("use_planning_scene"), value_type=bool),
+                "object_height": ParameterValue(LaunchConfiguration("object_height"), value_type=float),
+                "moveit_planning_time": ParameterValue(LaunchConfiguration("moveit_planning_time"), value_type=float),
+                "moveit_velocity_scaling": ParameterValue(LaunchConfiguration("moveit_velocity_scaling"), value_type=float),
+                "moveit_acceleration_scaling": ParameterValue(LaunchConfiguration("moveit_acceleration_scaling"), value_type=float),
+                "refine_at_pregrasp": ParameterValue(LaunchConfiguration("refine_at_pregrasp"), value_type=bool),
             }
         ],
     )

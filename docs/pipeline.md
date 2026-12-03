@@ -440,8 +440,8 @@ cv2.minAreaRect → 短边/长边/中心/角度
 |---|---|
 | 手眼标定 `T_base_cam` | 仍未标定；`grasp_executor` 依赖外部 TF |
 | 相机 → 机械臂 base 变换 | `bridge_node` 通过 TF 完成 `T_base_grasp = T_base_cam · T_cam_grasp` |
-| 抓取碰撞检测 | HGGD 原版依赖 `cupoch`（CUDA-only），仍未替换；`move_to_pose` 不做碰撞 |
-| 逆解 / 轨迹规划 | 官方驱动 `MoveToPose` 内部做 IK + 轨迹；复杂避障仍需 MoveIt |
+| 抓取碰撞检测 | HGGD 原版依赖 `cupoch`（CUDA-only）；真机执行器现可选 MoveIt PlanningScene（桌面 + 目标 box） |
+| 逆解 / 轨迹规划 | 驱动 `MoveToPose` 点对点；`motion_backend:=moveit` 走 MoveIt `compute_ik` + OMPL `RRTConnect` + `follow_joint_trajectory` |
 | CAN 驱动 B601-DM | 已接官方 `reBotArmController_ROS2` + `reBotArm_control_py`（Docker `rebotarm-ros2:jazzy`） |
 | 夹爪控制 | `grasp_executor` 调 `/rebotarm/gripper/command`；宽度映射仍是线性近似 |
 | 抓取闭环 / 失败重试 | 抬升后已用 `/rebotarm/gripper/state` 做在位/掉件判断；还没有自动重抓 |
@@ -480,8 +480,10 @@ p_pre = p_grasp - d_approach · R[:,0]
 
 `ros2_ws/src/rebot_stereo_grasp/rebot_stereo_grasp/executor_node.py` 已实现
 `DETECT → CHECK → COMPUTE → OPEN → PRE_GRASP → APPROACH → CLOSE → LIFT`
-（默认 `dry_run:=true`）。目前 `p_pre` 从**指尖目标位姿**回退，并增加
-`finger_offset` 让物体进入两指之间：
+（默认 `dry_run:=true`）。`motion_backend:=moveit` 时改用 MoveIt
+`compute_ik → plan_kinematic_path → execute_trajectory`，并支持 PlanningScene、
+attach/detach 和预抓取位视觉复测（`refine_at_pregrasp`）。目前 `p_pre`
+从**指尖目标位姿**回退，并增加 `finger_offset` 让物体进入两指之间：
 
 ```text
 p_end  = p_grasp + approach * finger_offset

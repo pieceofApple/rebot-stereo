@@ -175,8 +175,8 @@ open_margin   = 0.020
 
 - `gripper_close_mode:=force`（默认）：走到 `close_position`，靠 `max_effort`
   和 `stalled` 判断夹住；适合未知物体；
-- `gripper_close_mode:=position`：按 `width - squeeze` 算目标位置；适合刚性
-  已知物体，需要标定。
+- `gripper_close_mode:=position`：按 `width - 2*squeeze` 算目标位置；适合刚性
+  已知物体，需要标定。`gripper_close_squeeze` 是每侧过盈，默认 0.002 m。
 
 `stalled=true` 视为接触物体；`reached_goal=true` 且没有 stall 会打印警告，
 表示两指可能空闭。把 `fail_on_empty_close:=true` 可以让它直接失败。
@@ -197,6 +197,41 @@ open_margin   = 0.020
 - 默认只警告，不失败；`fail_on_verify:=true` 可让它直接失败。
 
 没有状态话题（例如假臂测试）时只警告并跳过。
+
+### 2.2 MoveIt 运动后端（复用 `rebot-mujoco`）
+
+`grasp_executor` 支持两种运动后端：
+
+```text
+motion_backend:=driver   # 原来的 /rebotarm/move_to_pose
+motion_backend:=moveit   # MoveIt IK + OMPL 规划 + /rebotarm/follow_joint_trajectory
+```
+
+`moveit` 后端移植了 `rebot-mujoco` 的 `stereo_pick_node` 策略：
+
+- `/compute_ik`（`GetPositionIK`，用当前关节做 seed）
+- `/plan_kinematic_path`（`GetMotionPlan`，OMPL `RRTConnect`）
+- `/execute_trajectory`（`ExecuteTrajectory`）
+- 可选 PlanningScene：桌面 box + 目标 box，允许夹爪/目标接触
+- 闭合后 attach，抬升后 detach
+- 预抓取位视觉复测（`refine_at_pregrasp`，默认关闭）
+- 过盈 2.5 mm/侧、闭合停 0.4 s、抬升停 0.5 s
+
+运行 MoveIt 硬件模式：
+
+```bash
+ros2 launch rebotarm_bringup driver.launch.py
+ros2 launch rebotarm_moveit_config hardware.launch.py use_rviz:=false
+
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
+  dry_run:=true \
+  motion_backend:=moveit \
+  camera_frame:=camera_optical \
+  use_planning_scene:=true
+```
+
+完整对比、参数和已验证结果见
+[`../docs/rebot_mujoco_motion_reuse.md`](../docs/rebot_mujoco_motion_reuse.md)。
 
 ## 3. 构建
 
@@ -237,16 +272,28 @@ ros2 launch rebot_stereo_grasp grasp_bridge.launch.py \
 调试，不能替代标定）：
 
 ```bash
+# 固定相机（eye-to-hand）：base_link -> camera_optical
 ros2 launch rebot_stereo_grasp grasp_bridge.launch.py \
   camera_frame:=camera_optical \
   publish_camera_tf:=true \
+  camera_parent:=base_link \
   camera_x:=0.30 camera_y:=0.0 camera_z:=0.40 \
   camera_roll:=0.0 camera_pitch:=0.0 camera_yaw:=0.0
+
+# 腕部相机（eye-in-hand）：end_link -> camera_optical
+# 这里的 xyz/rpy 是手眼标定的 T_end_cam，不是固定相机外参
+ros2 launch rebot_stereo_grasp grasp_bridge.launch.py \
+  camera_frame:=camera_optical \
+  publish_camera_tf:=true \
+  camera_parent:=end_link \
+  camera_x:=0.012 camera_y:=-0.004 camera_z:=0.085 \
+  camera_roll:=0.0 camera_pitch:=-0.349 camera_yaw:=3.1416
 ```
 
-`camera_x/y/z` 是 `base_link` 到相机光学原点的平移，`camera_roll/pitch/yaw`
-是固定轴 RPY（弧度）。真实手眼标定建议用 `AX=XB` 或 MoveIt 的
-`handeye_calibration`，并把结果交给 `robot_state_publisher`。
+`camera_x/y/z` 是父坐标系到相机光学原点的平移，`camera_roll/pitch/yaw`
+是固定轴 RPY（弧度）。腕部相机必须用 `camera_parent:=end_link`，否则相机
+不会跟着机械臂动。真实手眼标定建议用 `AX=XB`，并把结果写成
+`end_link -> camera_optical` 的静态 TF 或 URDF fixed joint。
 
 触发：
 
@@ -391,16 +438,37 @@ ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
 python3 test/full_chain_test.py
 ```
 
+MoveIt 后端（假 MoveIt 服务/动作，无 move_group）：
+
+```bash
+# 终端 A
+ros2 run rebot_stereo_grasp grasp_executor --ros-args \
+  -p dry_run:=false -p auto_detect:=false \
+  -p motion_backend:=moveit -p use_planning_scene:=true
+
+# 终端 B
+python3 test/moveit_smoke_test.py
+```
+
+预期：
+
+```text
+counts: {'ik': 3, 'plan': 3, 'execute': 3, 'apply': 6, 'get_scene': 2,
+         'gripper': 2}
+PASS
+```
+
 ## 6. 还没接的部分
 
 按优先级：
 
 1. **手眼标定**：`T_base_cam` 目前依赖外部 TF；真机需要 `T_end_cam` 和当前 FK。
 2. **夹爪标定**：`width` 米 → `gripper` 电机位置目前是线性近似，需要用实测表替换。
-3. **碰撞检测**：桌面、物体、接近走廊、两指扫掠体；当前 `move_to_pose` 只做 IK/轨迹。
-4. **MoveIt 规划**：复杂避障时把 `pre/grasp/lift` 转成 MoveIt 目标，走 `follow_joint_trajectory`。
-5. **复检与重试**：抬升后重新检测/称重，失败自动重抓。
-6. **安全**：看门狗、超时、`/rebotarm/disable`、硬件急停；当前已有单步超时和 `dry_run`。
+3. **真机场景参数**：MoveIt 的桌面/物体 box 默认取仿真值，必须按现场改；`object_height` 还没有实测。
+4. **place/stack**：已复用 pick + lift，还没有仿真里的 place_pre/place/retreat、两段张开和逐层垛顶重测。
+5. **视觉复测阈值**：`refine_at_pregrasp` 已实现但默认关闭，需要真机数据调 `refine_*`。
+6. **复检与重试**：抬升后已有夹爪状态判断，失败自动重抓还没有。
+7. **安全**：看门狗、超时、`/rebotarm/disable`、硬件急停；当前已有单步超时和 `dry_run`。
 
 ## 7. 与仿真策略的差异
 
