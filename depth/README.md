@@ -7,7 +7,7 @@
 | 文件 | 说明 |
 |---|---|
 | `camera_config.py` | 标定参数、分辨率换算、`stereoRectify` 映射、`Q` |
-| `mono_fusion.py` | 主程序：SGBM + Depth Anything V2 + refined + 网页/推流 |
+| `mono_fusion.py` | 主程序：SGBM + Depth Anything V2 + fused + 网页/推流 |
 | `web_measure.py` | 交互测量服务：点击、两点距离、YOLO/FastSAM 分割、冻结、深度图流 |
 | `web_ui.html` | 测量页面（上分割、下深度） |
 | `pointcloud_3d.py` | 实时点云 + PLY 导出 |
@@ -24,13 +24,14 @@
 d_stereo = 左目 SGBM + 右目 LR 一致性 + speckle/median
 m        = Depth Anything V2 相对逆深度
 d_mono   = a*m + b          在 d_stereo 有效像素上稳健拟合
-d_fused  = d_stereo（有效处），否则 d_mono
+d_fused  = d_stereo（有效处），否则 d_refined
 d_refined= d_mono + smooth(d_stereo - d_mono)
 ```
 
 - `d_stereo`：米制最可信，弱纹理/遮挡处有空洞；
 - `d_mono`：连续、轮廓清晰，绝对尺度靠全局拟合；
-- `d_fused`：完整但接缝处会夹带 SGBM 块状噪声；
+- `d_fused`：双目有效处直接用 SGBM，空洞用 refined 补；默认方案，
+  与 MuJoCo 仿真的 `fusion_mode:=fused` 一致；
 - `d_refined`：以 mono 为骨架，只把双目残差的低频部分回灌，
   连续且保留全局米制尺度。
 
@@ -57,7 +58,7 @@ bash scripts/run_web.sh
 - 顶部：`全部 / 分割 / 深度`
 - 点击：第 1 次 A，第 2 次 B，自动算三维直线距离
 - 直尺校验：冻结 -> 点两个刻度 -> 输入实际 mm
-- 深度源：`refined` / `stereo`
+- 深度源：`fused`（默认，双目 + 单目补洞）/ `refined` / `stereo`
 - 分割列表：点实例把 A 放到分割中心
 - **检测抓取**：冻结当前帧，后台跑 HGGD，显示最高分 6-DoF 抓取
   （score / 宽度 / Z / XYZ / 像素），并在画面上叠加抓取矩形和坐标轴
@@ -169,15 +170,15 @@ python3 depth/depth_4views.py
 
 ```text
 GET /api/status
-GET /api/measure?u=&v=&source=stereo|refined
+GET /api/measure?u=&v=&source=fused|refined|stereo
 GET /api/distance?u1=&v1=&u2=&v2=&source=
 GET /api/seg
 GET /api/freeze?on=1
 GET /api/overlay?on=0
 GET /stream
-GET /depth?source=refined
+GET /depth?source=fused
 GET /snapshot
-GET /depth_snapshot?source=stereo
+GET /depth_snapshot?source=fused
 ```
 
 ## 精度

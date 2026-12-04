@@ -70,7 +70,7 @@ def grab(args):
     return split_stereo(last)
 
 
-def stereo_depth(left, right, work_w, source="refined", mono_model=None,
+def stereo_depth(left, right, work_w, source="fused", mono_model=None,
                  fit_roi=None, fit_mode="monotone",
                  fit_z_min=150.0, fit_z_max=1000.0, min_depth_mm=150.0):
     """Return (rectified left, depth mm, K, disparity, stereo_ms, mono_ms,
@@ -79,10 +79,10 @@ def stereo_depth(left, right, work_w, source="refined", mono_model=None,
     ``source``:
       - ``stereo``  : raw SGBM only.  Fast, but holes exactly on low-texture
                       and transparent objects.
-      - ``fused``   : SGBM where valid, mono prior in the holes.
-      - ``refined`` : mono skeleton + low-frequency stereo correction.  This
-                      is the continuous / edge-preserving depth the rest of
-                      the project uses, and what HGGD should see.
+      - ``fused``   : SGBM where valid, refined (mono + stereo residual) in
+                      the holes.  Default; same policy as the MuJoCo
+                      ``gpu_stereo_node`` (``fusion_mode:=fused``).
+      - ``refined`` : mono skeleton + low-frequency stereo correction.
     """
     rect = cc.build_rectification(work_w)
     w, h = rect["size"]
@@ -349,6 +349,40 @@ def exclusion_mask(shape, rois):
         x0, y0, x1, y1 = parse_roi(spec, w, h)
         out[y0:y1, x0:x1] = True
     return out
+
+
+def gripper_instances_mask(res, shape, rois, border_px=3, min_frac=0.7):
+    """Mask of the FastSAM instances that make up the wrist gripper.
+
+    ``rois`` says *where* the gripper is expected; a segment is treated as
+    the gripper only when most of its pixels lie inside that region *and* it
+    touches the bottom edge of the frame.  Excluding the instance masks (not
+    the whole rectangle) keeps tabletop objects that overlap the region.
+    """
+    if res is None or getattr(res, "masks", None) is None:
+        return None
+    h, w = shape
+    data = res.masks.data.cpu().numpy()
+    if data.ndim == 4:
+        data = data[:, 0]
+    out = np.zeros((h, w), bool)
+    for spec in rois or ():
+        x0, y0, x1, y1 = parse_roi(spec, w, h)
+        roi = np.zeros((h, w), bool)
+        roi[max(0, y0):y1, max(0, x0):x1] = True
+        for raw in data:
+            m = cv2.resize(raw.astype(np.float32), (w, h),
+                           interpolation=cv2.INTER_NEAREST) > 0.5
+            area = float(m.sum())
+            if area <= 0:
+                continue
+            if float((m & roi).sum()) < min_frac * area:
+                continue
+            ys, _xs = np.nonzero(m)
+            if ys.size == 0 or int(ys.max()) < h - border_px:
+                continue          # not attached to the wrist edge -> keep it
+            out |= m
+    return out if out.any() else None
 
 
 def segment_all_masks(res, shape, roi, min_area=0.002, max_area=0.55,
@@ -628,9 +662,11 @@ def main():
                          "grasps are usually buttons / texture")
     ap.add_argument("--depth-scale", default="auto",
                     help="'auto' scales the model depth channel so median=600 mm")
-    ap.add_argument("--depth-source", default="refined",
-                    choices=("refined", "fused", "stereo"),
-                    help="refined = mono + stereo residual (default); "
+    ap.add_argument("--depth-source", default="fused",
+                    choices=("fused", "refined", "stereo"),
+                    help="fused = SGBM where valid + refined holes (default, "
+                         "matches the MuJoCo fusion_mode:=fused policy); "
+                         "refined = mono + stereo residual; "
                          "stereo = raw SGBM (holes on keyboard / transparent objects)")
     ap.add_argument("--fit-mode", default="monotone",
                     choices=("linear", "monotone"),
@@ -673,6 +709,10 @@ def main():
                     help="class-agnostic FastSAM 'segment everything' pass; "
                          "builds a union mask over the tabletop ROI so HGGD can "
                          "work on unknown objects without any class labels")
+    ap.add_argument("--target-point", default="",
+                    help="operator-selected object point 'u,v' (normalized 0..1 "
+                         "or pixels); only FastSAM segments containing it are "
+                         "used. Class-agnostic target selection.")
     ap.add_argument("--fastsam-model",
                     default=os.path.join(ROOT, "yolo", "FastSAM-s.pt"))
     ap.add_argument("--seg-conf", type=float, default=0.4)
@@ -721,6 +761,11 @@ def main():
                     help="binary mask PNG (white = allowed region). Use this "
                          "for objects YOLO cannot name (custom detector / SAM / "
                          "colour threshold). The ROI is the mask bounding box.")
+    ap.add_argument("--exclude-instances-roi", action="append", default=None,
+                    help="remove only the FastSAM instances that lie inside "
+                         "x0,y0,x1,y1 and touch the bottom edge (the wrist "
+                         "gripper); unlike --exclude-roi this does not blank "
+                         "the whole rectangle")
     ap.add_argument("--exclude-person", dest="exclude_person",
                     action="store_true", default=True,
                     help="remove YOLO person pixels from the heat-map (default)")
@@ -862,6 +907,14 @@ def main():
         t0 = time.time()
         seg_res = fastsam_predict(lr, args.fastsam_model, args.seg_conf,
                                   args.seg_iou, args.seg_imgsz, args.device)
+        if args.exclude_instances_roi:
+            gmask = gripper_instances_mask(
+                seg_res, lr.shape[:2], args.exclude_instances_roi,
+                border_px=args.border_px)
+            if gmask is not None:
+                exclude = gmask if exclude is None else (exclude | gmask)
+                print(f"gripper instance mask: {gmask.mean()*100:.1f}% "
+                      f"of frame")
         union, seg_masks = segment_all_masks(
             seg_res, lr.shape[:2], base_roi,
             min_area=args.seg_min_area, max_area=args.seg_max_area,
@@ -941,6 +994,25 @@ def main():
                 seg_targets.append((body, bbox, i, fp))
             if thin:
                 print(f"  skipped {thin} thin/protrusion segment(s)")
+            if str(args.target_point or "").strip():
+                try:
+                    tu, tv = [float(v) for v in
+                              str(args.target_point).split(",")[:2]]
+                    if tu <= 1.0 and tv <= 1.0:
+                        tu *= lr.shape[1]
+                        tv *= lr.shape[0]
+                    hit = [t for t in seg_targets
+                           if t[0][int(round(tv)), int(round(tu))]]
+                    if hit:
+                        keep = hit[0][2]
+                        seg_targets = [t for t in seg_targets if t[2] == keep]
+                        print(f"  target point ({tu:.0f},{tv:.0f}) -> "
+                              f"segment #{keep}")
+                    else:
+                        print(f"  warning: target point ({tu:.0f},{tv:.0f}) "
+                              f"is not inside any kept segment")
+                except (ValueError, IndexError):
+                    print(f"  warning: bad --target-point {args.target_point!r}")
             seg_count = len(seg_targets)
             suppress = ~union
             outline = union
@@ -1142,7 +1214,7 @@ def main():
                   + (f" (median {np.median(zs):.0f} mm)" if zs else ""))
         hints = []
         if st.get("no_depth", 0):
-            hints.append("--depth-source refined (fill SGBM holes)")
+            hints.append("--depth-source fused (fill SGBM holes)")
         if st.get("width", 0):
             hints.append(f"predicted widths exceed {args.max_width*1000:.0f} mm; "
                          "move closer or tighten --roi")

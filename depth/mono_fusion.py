@@ -6,7 +6,9 @@
 1. SGBM stereo：左目视差，米制锚点，纹理好时精度高，但弱纹理/遮挡会空洞。
 2. mono prior：Depth Anything V2 / MiDaS 的相对逆深度，经 a*m+b 对齐到视差域。
    连续、轮廓清晰，但绝对尺度靠全局拟合，局部可能偏。
-3. fused：d_stereo 有效处用双目，空洞处用 mono。简单直接，但边界可能有接缝。
+3. fused（默认，与 MuJoCo 仿真的 fusion_mode:=fused 一致）：
+       d_stereo 有效处用双目，空洞处用 refined（mono 骨架 + 双目残差）。
+       既保留双目的米制精度，又用连续的单目先验补洞。
 4. refined：以 mono 为骨架，用双目残差的平滑场做局部校正：
        d_refined = d_mono + smooth(d_stereo - d_mono)
    既保留 mono 的连续/清晰，又把双目的局部米制偏差拉回来。
@@ -65,10 +67,23 @@ class MonoDepth:
                 "  curl -L -o %s "
                 "https://huggingface.co/onnx-community/depth-anything-v2-small/"
                 "resolve/main/onnx/model.onnx" % (model_path, model_path))
-        self.net = cv2.dnn.readNetFromONNX(model_path)
         self.model_path = model_path
         self.is_midas = "midas" in os.path.basename(model_path).lower()
         self.side = int(side) if side else 518
+        # Prefer onnxruntime: OpenCV 4.x cannot load this dynamic-shape ONNX
+        # (it logs parseShape errors but does not raise), so the fallback in
+        # an exception handler never triggers.  Use cv2.dnn only if ort is
+        # not installed.
+        self.net = None
+        self.ort = None
+        try:
+            import onnxruntime as ort
+            self.ort = ort.InferenceSession(
+                model_path, providers=["CPUExecutionProvider"]
+            )
+            self._ort_input = self.ort.get_inputs()[0].name
+        except Exception:  # noqa: BLE001
+            self.net = cv2.dnn.readNetFromONNX(model_path)
 
     def infer(self, bgr):
         h, w = bgr.shape[:2]
@@ -85,8 +100,13 @@ class MonoDepth:
         mean = np.array([0.485, 0.456, 0.406], np.float32)
         std = np.array([0.229, 0.224, 0.225], np.float32)
         blob = ((img - mean) / std).transpose(2, 0, 1)[None].copy()
-        self.net.setInput(blob)
-        out = self.net.forward()[0]
+        if self.ort is not None:
+            out = self.ort.run(None, {self._ort_input: blob})[0]
+            while out.ndim > 2:
+                out = out[0]
+        else:
+            self.net.setInput(blob)
+            out = self.net.forward()[0]
         return cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
 
 
@@ -389,8 +409,10 @@ def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
             z_median_mm=(float(np.median(rect["focal_px"] * rect["baseline_mm"]
                                          / d_mono[zm])) if zm.any() else 0.0))
 
-    d_fused = np.where(valid, d_stereo, d_mono)
     d_refined = refine_mono(d_mono, d_stereo, valid, nd, sigma=sigma)
+    # MuJoCo 仿真的 fused 方案：双目有效处直接取 SGBM，空洞用
+    # refined（mono 骨架 + 双目残差）补，避免 mono 在有效区的局部尺度偏差。
+    d_fused = np.where(valid, d_stereo, d_refined)
 
     return dict(left=lr, right=rr, rect=rect, nd=nd,
                 d_stereo=d_stereo, d_mono=d_mono,
@@ -466,6 +488,101 @@ def save_result(res, canvas, stamp=None):
     return paths
 
 
+class RosStereoPublisher:
+    """Publish the rectified left image, metric depth and intrinsics.
+
+    Lets the interactive web UI own ``/dev/video0`` while the ROS grasp
+    bridge consumes the same frames, instead of running two processes that
+    fight over the camera.
+    """
+
+    def __init__(self, frame_id="camera_optical",
+                 rgb_topic="/stereo/left/image_raw",
+                 depth_topic="/stereo/depth",
+                 info_topic="/stereo/left/camera_info",
+                 depth_stereo_topic="/stereo/depth_stereo",
+                 right_topic="/stereo/right/image_raw",
+                 right_info_topic="/stereo/right/camera_info"):
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from sensor_msgs.msg import CameraInfo, Image
+
+        self._rclpy = rclpy
+        self._Image = Image
+        self._CameraInfo = CameraInfo
+        rclpy.init()
+        self.node = Node("stereo_camera")
+        qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                         reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.frame_id = frame_id
+        self.rgb_pub = self.node.create_publisher(Image, rgb_topic, qos)
+        self.depth_pub = self.node.create_publisher(Image, depth_topic, qos)
+        self.info_pub = self.node.create_publisher(CameraInfo, info_topic, qos)
+        self.depth_stereo_pub = self.node.create_publisher(
+            Image, depth_stereo_topic, qos)
+        self.right_pub = self.node.create_publisher(Image, right_topic, qos)
+        self.right_info_pub = self.node.create_publisher(
+            CameraInfo, right_info_topic, qos)
+
+    def _image_msg(self, img, stamp, encoding):
+        msg = self._Image()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.frame_id
+        msg.height, msg.width = img.shape[:2]
+        msg.encoding = encoding
+        msg.is_bigendian = 0
+        ch = 3 if encoding == "bgr8" else 1
+        msg.step = msg.width * 4 if encoding == "32fc1" else msg.width * ch
+        msg.data = np.ascontiguousarray(img).tobytes()
+        return msg
+
+    def _info_msg(self, stamp, width, height, p):
+        info = self._CameraInfo()
+        info.header.stamp = stamp
+        info.header.frame_id = self.frame_id
+        info.width, info.height = width, height
+        info.distortion_model = "plumb_bob"
+        info.d = [0.0, 0.0, 0.0, 0.0, 0.0]
+        pp = np.asarray(p, dtype=np.float64).reshape(3, 4)
+        info.k = [float(v) for v in pp[:3, :3].reshape(-1)]
+        info.p = [float(v) for v in pp.reshape(-1)]
+        return info
+
+    def publish(self, rgb, depth_m, k, depth_stereo_m=None,
+                right=None, right_p=None):
+        stamp = self.node.get_clock().now().to_msg()
+        msg = self._image_msg(rgb, stamp, "bgr8")
+        self.rgb_pub.publish(msg)
+
+        dmsg = self._image_msg(
+            np.ascontiguousarray(depth_m, dtype=np.float32), stamp, "32fc1")
+        self.depth_pub.publish(dmsg)
+
+        info = self._info_msg(stamp, dmsg.width, dmsg.height, k)
+        self.info_pub.publish(info)
+
+        if depth_stereo_m is not None:
+            smsg = self._image_msg(
+                np.ascontiguousarray(depth_stereo_m, dtype=np.float32),
+                stamp, "32fc1")
+            self.depth_stereo_pub.publish(smsg)
+
+        if right is not None:
+            rmsg = self._image_msg(right, stamp, "bgr8")
+            self.right_pub.publish(rmsg)
+            if right_p is not None:
+                self.right_info_pub.publish(
+                    self._info_msg(stamp, rmsg.width, rmsg.height, right_p))
+
+    def shutdown(self):
+        try:
+            self.node.destroy_node()
+        finally:
+            if self._rclpy.ok():
+                self._rclpy.shutdown()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default="", help="左右拼接的双目图")
@@ -533,6 +650,14 @@ def main():
                     help="只用这个距离内的双目点拟合 mono（mm）")
     ap.add_argument("--fit-z-max", type=float, default=1000.0,
                     help="只用这个距离内的双目点拟合 mono（mm）")
+    ap.add_argument("--ros", action="store_true",
+                    help="同时发布 ROS 2 话题（/stereo/left/image_raw、"
+                         "/stereo/depth、/stereo/left/camera_info）")
+    ap.add_argument("--ros-frame", default="camera_optical",
+                    help="ROS 图像 frame_id（默认 camera_optical）")
+    ap.add_argument("--ros-rgb-topic", default="/stereo/left/image_raw")
+    ap.add_argument("--ros-depth-topic", default="/stereo/depth")
+    ap.add_argument("--ros-info-topic", default="/stereo/left/camera_info")
     ap.add_argument("--no-near-weight", dest="near_weight",
                     action="store_false", default=True,
                     help="关闭近距离加权")
@@ -575,6 +700,16 @@ def main():
         work_w = args.width
         work_h = int(round(work_w * 1080 / 1920.0))
         rect = cc.build_rectification(work_w, work_h)
+        ros_pub = None
+        if args.ros:
+            ros_pub = RosStereoPublisher(
+                frame_id=args.ros_frame,
+                rgb_topic=args.ros_rgb_topic,
+                depth_topic=args.ros_depth_topic,
+                info_topic=args.ros_info_topic)
+            print("ROS: %s + %s -> %s" % (
+                args.ros_rgb_topic, args.ros_depth_topic, args.ros_frame),
+                flush=True)
         writer = None
         fps_t, fps_n, fps = time.time(), 0, 0.0
         do_show = args.show or not (args.stream or args.web or args.record)
@@ -634,6 +769,29 @@ def main():
                                    fit_near_weight=args.near_weight,
                                    min_depth_mm=args.stereo_min_depth)
                 m_cache = res["m"]
+                if ros_pub is not None:
+                    disp = (res["d_fused"] if mono is not None
+                            else res["d_stereo"])
+                    depth_m = np.zeros(disp.shape, np.float32)
+                    okd = disp > 0.1
+                    depth_m[okd] = (
+                        rect["focal_px"] * rect["baseline_mm"]
+                        / disp[okd]) / 1000.0
+                    dstr = res["d_stereo"]
+                    depth_s = np.zeros(dstr.shape, np.float32)
+                    oks = dstr > 0.1
+                    depth_s[oks] = (
+                        rect["focal_px"] * rect["baseline_mm"]
+                        / dstr[oks]) / 1000.0
+                    # ROS CameraInfo P is in pixels; the proven stereo node
+                    # expects the translation column in metres, while our
+                    # rectification matrices come from a millimetre calibration.
+                    right_p = rect["P2"][:3, :4].copy()
+                    right_p[:, 3] /= 1000.0
+                    ros_pub.publish(
+                        res["left"], depth_m, rect["P1"][:3, :4],
+                        depth_stereo_m=depth_s, right=res["right"],
+                        right_p=right_p)
                 frame_idx += 1
                 fps_n += 1
                 if time.time() - fps_t >= 1.0:
@@ -665,6 +823,8 @@ def main():
             print("\nstopped", flush=True)
         finally:
             cap.release()
+            if ros_pub is not None:
+                ros_pub.shutdown()
             if writer is not None:
                 writer.release()
             if stream is not None:

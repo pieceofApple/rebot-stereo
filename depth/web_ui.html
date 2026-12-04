@@ -98,9 +98,9 @@ input[type=number],input[type=text]{background:#0d1117;color:var(--fg);border:1p
         <div class="cap">YOLO 分割 / left</div>
       </div>
       <div class="pane" id="paneDepth">
-        <img id="depth" src="/depth?source=refined" alt="depth">
+        <img id="depth" src="/depth?source=fused" alt="depth">
         <svg id="overlayD" viewBox="0 0 800 450" preserveAspectRatio="xMidYMid meet"></svg>
-        <div class="cap" id="depthCap">深度图 / refined</div>
+        <div class="cap" id="depthCap">深度图 / fused</div>
         <div class="legend"><div class="bar"></div>
           <div class="lbl"><span id="lgTop">-</span><span id="lgBot">-</span></div></div>
       </div>
@@ -116,7 +116,8 @@ input[type=number],input[type=text]{background:#0d1117;color:var(--fg);border:1p
     <div class="card">
       <h2>深度源</h2>
       <div class="btns" style="margin:0">
-        <label class="radio"><input type="radio" name="src" value="refined" checked> refined（连续）</label>
+        <label class="radio"><input type="radio" name="src" value="fused" checked> fused（双目 + 单目补洞）</label>
+        <label class="radio"><input type="radio" name="src" value="refined"> refined（连续）</label>
         <label class="radio"><input type="radio" name="src" value="stereo"> stereo（仅 SGBM 有效）</label>
       </div>
       <div class="muted" style="margin-top:6px">stereo 没有有效视差时会显示不可测。</div>
@@ -223,14 +224,14 @@ const state = {
   scale: parseFloat(localStorage.getItem("scale") || "1") || 1,
   frozen: false,
   showMask: true,
-  src: "refined",
+  src: "fused",
   view: "dual",
   depthRange: [200, 1000],
 };
 
 function srcName() {
   const el = document.querySelector('input[name="src"]:checked');
-  return el ? el.value : "refined";
+  return el ? el.value : "fused";
 }
 function fmt(v, d = 1) {
   return (v === null || v === undefined || !isFinite(v)) ? "-" : Number(v).toFixed(d);
@@ -469,7 +470,7 @@ function pointText(p, prefix) {
   }
   $(prefix + "Z").textContent = `${fmt(scaled(p.depth_mm), 1)} mm`;
   $(prefix + "XY").textContent = `${fmt(scaled(p.x_mm), 1)} / ${fmt(scaled(p.y_mm), 1)} mm`;
-  const filled = (p.source === "refined" && !p.stereo_valid) ? " · 单目补洞" : "";
+  const filled = ((p.source === "fused" || p.source === "refined") && !p.stereo_valid) ? " · 单目补洞" : "";
   $(prefix + "D").textContent = `${fmt(p.disparity, 2)} px · ${p.source}${filled}`;
 }
 

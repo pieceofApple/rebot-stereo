@@ -327,12 +327,30 @@ ros2 topic echo /rebot_stereo_grasp/executor_events
 
 ### 接真机
 
-先启动驱动并确认：
+本机的 B601-DM 通过 ESP32 USB-JTAG CDC（`/dev/ttyACM0`）走 `mcu-serial`
+协议；上游 SDK 默认按 `dm-serial` 打开，会一直超时。用仓库脚本预检并启动：
 
 ```bash
-ros2 launch rebotarm_bringup driver.launch.py
-ros2 service call /rebotarm/enable std_srvs/srv/Trigger
-ros2 topic echo /rebotarm/arm_status --once
+# 交互式：先只读扫描电机 + 打印当前关节角，确认后才 enable
+bash scripts/start_arm.sh
+
+# 后台启动（例如给 agent / 远程使用）
+ASSUME_YES=1 DETACH=1 bash scripts/start_arm.sh
+docker logs -f rebot-arm-driver
+```
+
+脚本做三件事：
+
+1. `motorbridge scan --transport mcu-serial` 只读扫描 1–7 号电机，0 个电机就退出；
+2. 只读打印当前姿态（不 enable，不产生运动）；
+3. 确认后才启动驱动并 **保持当前位姿**。驱动启动不会自动回零，只有
+   Ctrl+C / `safe_home` 才会回零；第一次运行请清空工作空间，手放在急停上。
+
+驱动起来后确认：
+
+```bash
+ros2 topic echo /rebotarm/arm_status --once   # enabled: true, error_codes: []
+ros2 topic echo /rebotarm/joint_states --once
 ```
 
 再把 `dry_run` 关掉：
@@ -346,7 +364,12 @@ ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
   finger_offset:=0.02 \
   lift_clearance:=0.06 \
   gripper_close_mode:=force \
-  gripper_max_effort:=1.0
+  gripper_max_effort:=1.0 \
+  move_duration:=8.0 \
+  approach_duration:=6.0 \
+  lift_duration:=6.0 \
+  moveit_velocity_scaling:=0.1 \
+  moveit_acceleration_scaling:=0.1
 ```
 
 第一次务必先小幅运动、低速、空载，确认 `[EXEC][APPROACH]` 的目标位姿和
@@ -438,6 +461,27 @@ ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
 
 python3 test/full_chain_test.py
 ```
+
+真实相机（容器内，手眼 TF 已内置）：
+
+```bash
+# A. 只用 ROS 相机节点
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py dry_run:=true
+
+# B. 网页 + ROS 共用同一路相机（视觉网页保持可用）
+python3 depth/mono_fusion.py --live --web --ros --port 8080 \
+  --segmenter fastsam --depth-min 177 --depth-max 500 --profile quality
+ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
+  dry_run:=true camera_start:=false
+
+# 触发一次抓取（dry-run 不动机械臂）
+ros2 service call /rebot_stereo_grasp/execute std_srvs/srv/Trigger
+```
+
+`pick_and_place.launch.py` 默认发布 `end_link -> camera_optical`
+（见 `calibration/results/t_end_cam.yaml`），并启动 `stereo_camera`、
+`grasp_bridge` 和 `grasp_executor`。用 `--ros` 跑网页时把
+`camera_start:=false`，避免两个进程同时占用 `/dev/video0`。
 
 MoveIt 后端（假 MoveIt 服务/动作，无 move_group）：
 

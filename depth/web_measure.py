@@ -11,16 +11,16 @@
   - 点两下：测两点三维直线距离（可用直尺读数校验）
   - 右侧实例列表：点一下把 A 放到分割中心
   - “检测抓取”：冻结当前帧，跑 HGGD，显示最高分 6-DoF 抓取
-  - 冻结画面、切换 stereo / refined、显示/隐藏掩码
+  - 冻结画面、切换 fused / refined / stereo、显示/隐藏掩码
 
 接口：
   /                 页面
   /stream           RGB MJPEG（已叠加掩码）
   /snapshot         当前 RGB JPEG
-  /depth            深度图 MJPEG（?source=refined|stereo）
+  /depth            深度图 MJPEG（?source=fused|refined|stereo）
   /depth_snapshot   当前深度图 JPEG
   /api/status       状态
-  /api/measure      ?u=&v=&source=stereo|refined
+  /api/measure      ?u=&v=&source=fused|refined|stereo
   /api/distance     ?u1=&v1=&u2=&v2=&source=
   /api/seg          实例列表（含中心点深度）
   /api/grasp        触发抓取检测（后台线程）
@@ -228,11 +228,12 @@ class MeasureServer:
         self._cond = threading.Condition(self._lock)
         self._jpeg = None
         self._seq = 0
-        self._depth_jpeg = {"refined": None, "stereo": None}
-        self._depth_seq = {"refined": 0, "stereo": 0}
+        self._depth_jpeg = {"fused": None, "refined": None, "stereo": None}
+        self._depth_seq = {"fused": 0, "refined": 0, "stereo": 0}
         self._fps = 0.0
         self._left = None
         self._d_stereo = None
+        self._d_fused = None
         self._d_refined = None
         self._valid = None
         self._Q = None
@@ -333,7 +334,8 @@ class MeasureServer:
             self._depth_min, self._depth_max = lo, hi
             self._range_gen += 1
             if self._Q is not None:
-                for key, disp in (("refined", self._d_refined),
+                for key, disp in (("fused", self._d_fused),
+                                  ("refined", self._d_refined),
                                   ("stereo", self._d_stereo)):
                     buf = self._encode_depth(disp, self._Q)
                     if buf is not None:
@@ -359,7 +361,8 @@ class MeasureServer:
                 if self._left is None:
                     return {"ok": False, "error": "no frame yet"}
                 left = self._left.copy()
-                disp = self._d_refined.copy()
+                disp = (self._d_fused if self._d_fused is not None
+                        else self._d_refined).copy()
                 q = self._Q.copy()
                 K = self._K.copy() if self._K is not None else None
                 frame_idx = self._frame_idx
@@ -400,7 +403,7 @@ class MeasureServer:
                 "--out", out_dir,
             ]
             if gripper_roi is not None:
-                cmd += ["--exclude-roi",
+                cmd += ["--exclude-instances-roi",
                         "%.4f,%.4f,%.4f,%.4f" % gripper_roi]
             if drop_border:
                 cmd.append("--drop-border")
@@ -482,6 +485,7 @@ class MeasureServer:
             return
         self._frame_idx += 1
         ds = res["d_stereo"]
+        df = res["d_fused"]
         dr = res["d_refined"]
         valid = res["valid"]
         q = res["rect"]["Q"]
@@ -491,7 +495,7 @@ class MeasureServer:
             try:
                 seg = self.yolo.infer(left)
                 for i, inst in enumerate(seg):
-                    inst.update(self._instance_depth(inst, ds, dr, valid, q))
+                    inst.update(self._instance_depth(inst, ds, df, dr, valid, q))
                     inst["color_bgr"], inst["color"] = COLORS[i % len(COLORS)]
             except Exception as exc:  # noqa: BLE001
                 print("[web] YOLO infer failed: %s" % exc, flush=True)
@@ -503,12 +507,14 @@ class MeasureServer:
             rng = (self._depth_min, self._depth_max)
             gen = self._range_gen
         depth_jpg = {
+            "fused": self._encode_depth(df, q, rng),
             "refined": self._encode_depth(dr, q, rng),
             "stereo": self._encode_depth(ds, q, rng),
         }
         with self._cond:
             self._left = left
             self._d_stereo = ds
+            self._d_fused = df
             self._d_refined = dr
             self._valid = valid
             self._Q = q
@@ -559,7 +565,7 @@ class MeasureServer:
         return out[:3] / out[3]
 
     @classmethod
-    def _measure_arrays(cls, u, v, source, ds, dr, valid, q):
+    def _measure_arrays(cls, u, v, source, ds, df, dr, valid, q):
         h, w = ds.shape
         ui, vi = int(round(u)), int(round(v))
         if not (0 <= ui < w and 0 <= vi < h):
@@ -572,9 +578,17 @@ class MeasureServer:
         count = int(pv.sum())
         stereo_d = float(np.median(pd[pv])) if count >= 5 else 0.0
         px_stereo = float(ds[vi, ui]) if ds[vi, ui] > 0 else stereo_d
+        px_fused = float(df[vi, ui]) if df[vi, ui] > 0 else 0.0
         px_ref = float(dr[vi, ui]) if dr[vi, ui] > 0 else 0.0
         if source == "stereo":
             d, src = px_stereo, ("stereo" if px_stereo > 0 else "none")
+        elif source == "fused":
+            if px_fused > 0:
+                d, src = px_fused, "fused"
+            elif px_stereo > 0:
+                d, src = px_stereo, "stereo"
+            else:
+                d, src = 0.0, "none"
         else:
             if px_ref > 0:
                 d, src = px_ref, "refined"
@@ -594,15 +608,15 @@ class MeasureServer:
                    depth_mm=float(xyz[2]))
         return out
 
-    def measure(self, u, v, source="refined"):
+    def measure(self, u, v, source="fused"):
         with self._lock:
             if self._left is None:
                 return {"ok": False, "error": "no frame yet"}
-            ds, dr = self._d_stereo, self._d_refined
+            ds, df, dr = self._d_stereo, self._d_fused, self._d_refined
             valid, q = self._valid, self._Q
-        return self._measure_arrays(u, v, source, ds, dr, valid, q)
+        return self._measure_arrays(u, v, source, ds, df, dr, valid, q)
 
-    def distance(self, u1, v1, u2, v2, source="refined"):
+    def distance(self, u1, v1, u2, v2, source="fused"):
         a = self.measure(u1, v1, source)
         b = self.measure(u2, v2, source)
         if not (a.get("ok") and b.get("ok")):
@@ -618,19 +632,24 @@ class MeasureServer:
             "dist_px": float(np.hypot(u2 - u1, v2 - v1)),
         }
 
-    def _instance_depth(self, inst, ds, dr, valid, q, source="refined"):
+    def _instance_depth(self, inst, ds, df, dr, valid, q, source="fused"):
         mask = inst["mask"]
         ys, xs = np.nonzero(mask)
         if xs.size == 0:
             return {"ok": False, "centroid": [0, 0]}
         cx, cy = int(round(xs.mean())), int(round(ys.mean()))
         use = mask if source != "stereo" else (mask & (ds > 0))
-        dmap = dr if source != "stereo" else ds
+        if source == "stereo":
+            dmap = ds
+        elif source == "fused":
+            dmap = df
+        else:
+            dmap = dr
         ys, xs = np.nonzero(use)
         d = dmap[ys, xs].astype(np.float64)
         keep = d > 0
         if int(keep.sum()) < 12:
-            out = self._measure_arrays(cx, cy, source, ds, dr, valid, q)
+            out = self._measure_arrays(cx, cy, source, ds, df, dr, valid, q)
             out["centroid"] = [cx, cy]
             return out
         xs, ys, d = xs[keep], ys[keep], d[keep]
@@ -640,13 +659,13 @@ class MeasureServer:
         good = np.abs(wt) > 1e-9
         xyz = out[good, :3] / wt[good][:, None]
         if xyz.shape[0] < 12:
-            out = self._measure_arrays(cx, cy, source, ds, dr, valid, q)
+            out = self._measure_arrays(cx, cy, source, ds, df, dr, valid, q)
             out["centroid"] = [cx, cy]
             return out
         med = np.median(xyz, axis=0)
         return {"ok": True, "centroid": [cx, cy],
                 "x_mm": float(med[0]), "y_mm": float(med[1]),
-                "depth_mm": float(med[2]), "source": "refined",
+                "depth_mm": float(med[2]), "source": source,
                 "disparity": float(np.median(d))}
 
     # ---------- 绘制 / 编码 ----------
@@ -698,33 +717,43 @@ class MeasureServer:
                     0.52, (0, 255, 255), 1, cv2.LINE_AA)
         return out
 
-    @staticmethod
-    def _instance_in_rect(inst, rect):
-        """True when an instance's centre/bbox lies in an exclusion rect."""
-        if rect is None:
-            return False
-        x0, y0, x1, y1 = rect
-        cx, cy = inst.get("centroid", (0, 0))
-        if x0 <= cx < x1 and y0 <= cy < y1:
-            return True
-        bb = inst.get("bbox")
-        if bb and len(bb) == 4:
-            return (bb[0] >= x0 and bb[1] >= y0
-                    and bb[2] <= x1 and bb[3] <= y1)
-        return False
+    def _gripper_indices(self, seg, shape):
+        """Indices of the segments that make up the wrist gripper.
+
+        ``gripper_roi`` only says *where* to look: a segment counts as the
+        gripper when most of its pixels lie inside that region and it
+        touches the bottom edge.  Only those instance masks are hidden or
+        excluded, so tabletop objects overlapping the region stay visible.
+        """
+        if not self._exclude_gripper or not seg:
+            return set()
+        h, w = shape[:2]
+        x0, y0, x1, y1 = self._gripper_px(shape)
+        out = set()
+        for i, inst in enumerate(seg):
+            m = inst.get("mask")
+            if m is None or m.shape[:2] != (h, w):
+                continue
+            area = float(m.sum())
+            if area <= 0:
+                continue
+            inside = float(m[max(0, y0):y1, max(0, x0):x1].sum())
+            if inside < 0.7 * area:
+                continue
+            ys, _xs = np.nonzero(m)
+            if ys.size and int(ys.max()) >= h - 3:
+                out.add(i)
+        return out
 
     def _annotate(self, left, seg):
         img = left.copy()
-        excl = self._gripper_px(img.shape) if self._exclude_gripper else None
-
-        def excluded(inst):
-            return self._instance_in_rect(inst, excl)
+        hidden = self._gripper_indices(seg, img.shape)
 
         if self._overlay and seg:
             ov = img.copy()
             drawn = []
-            for inst in seg:
-                if excluded(inst):
+            for i, inst in enumerate(seg):
+                if i in hidden:
                     continue
                 poly = inst.get("poly")
                 if poly is None or len(poly) < 3:
@@ -736,8 +765,8 @@ class MeasureServer:
                 img = cv2.addWeighted(ov, 0.22, img, 0.78, 0)
             for pts, color in drawn:
                 cv2.polylines(img, [pts], True, color, 2, cv2.LINE_AA)
-            for inst in seg:
-                if excluded(inst):
+            for i, inst in enumerate(seg):
+                if i in hidden:
                     continue
                 cx, cy = inst.get("centroid", [0, 0])
                 color = inst["color_bgr"]
@@ -754,13 +783,24 @@ class MeasureServer:
                               (20, 20, 20), -1)
                 cv2.putText(img, label, (x + 3, y), cv2.FONT_HERSHEY_SIMPLEX,
                             0.5, color, 1, cv2.LINE_AA)
-        if self._overlay and excl is not None:
-            x0, y0, x1, y1 = excl
-            cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1),
-                          (0, 140, 255), 1, cv2.LINE_AA)
-            cv2.putText(img, "gripper excluded", (x0 + 4, y0 + 15),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1,
-                        cv2.LINE_AA)
+        if self._overlay and hidden:
+            union = np.zeros(img.shape[:2], bool)
+            for i in hidden:
+                m = seg[i].get("mask")
+                if m is not None:
+                    union |= m.astype(bool)
+            if union.any():
+                cnts, _ = cv2.findContours(union.astype(np.uint8),
+                                           cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(img, cnts, -1, (0, 140, 255), 1,
+                                 cv2.LINE_AA)
+                ys, xs = np.nonzero(union)
+                ux, uy = int(xs.mean()), int(ys.min())
+                cv2.putText(img, "gripper excluded (instance)",
+                            (max(4, ux - 90), max(14, uy - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1,
+                            cv2.LINE_AA)
         if self._frozen:
             cv2.putText(img, "FROZEN", (img.shape[1] - 110, 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 255), 2,
@@ -787,12 +827,12 @@ class MeasureServer:
         with self._lock:
             seg = list(self._seg)
             left = self._left
-            excl = (self._gripper_px(left.shape)
-                    if (left is not None and self._exclude_gripper) else None)
+        hidden_idx = (self._gripper_indices(seg, left.shape)
+                      if left is not None else set())
         out = []
         hidden = 0
-        for inst in seg:
-            if self._instance_in_rect(inst, excl):
+        for i, inst in enumerate(seg):
+            if i in hidden_idx:
                 hidden += 1
                 continue
             item = {"name": inst.get("name", "object"),
@@ -819,7 +859,7 @@ class MeasureServer:
                 self._cond.wait(timeout)
             return self._jpeg, self._seq
 
-    def depth_snapshot(self, source="refined"):
+    def depth_snapshot(self, source="fused"):
         with self._lock:
             return self._depth_jpeg.get(source)
 
@@ -871,14 +911,14 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(data, "image/jpeg")
             elif path == "/depth":
-                src = query.get("source", ["refined"])[0]
-                if src not in ("refined", "stereo"):
-                    src = "refined"
+                src = query.get("source", ["fused"])[0]
+                if src not in ("fused", "refined", "stereo"):
+                    src = "fused"
                 self._stream_depth(srv, src)
             elif path == "/depth_snapshot":
-                src = query.get("source", ["refined"])[0]
-                if src not in ("refined", "stereo"):
-                    src = "refined"
+                src = query.get("source", ["fused"])[0]
+                if src not in ("fused", "refined", "stereo"):
+                    src = "fused"
                 data = srv.depth_snapshot(src)
                 if data is None:
                     self.send_error(503, "no frame yet")
@@ -890,14 +930,14 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(srv.measure(
                     float(query.get("u", ["0"])[0]),
                     float(query.get("v", ["0"])[0]),
-                    query.get("source", ["refined"])[0]))
+                    query.get("source", ["fused"])[0]))
             elif path == "/api/distance":
                 self._json(srv.distance(
                     float(query.get("u1", ["0"])[0]),
                     float(query.get("v1", ["0"])[0]),
                     float(query.get("u2", ["0"])[0]),
                     float(query.get("v2", ["0"])[0]),
-                    query.get("source", ["refined"])[0]))
+                    query.get("source", ["fused"])[0]))
             elif path == "/api/seg":
                 self._json(srv.segments())
             elif path == "/api/grasp":
