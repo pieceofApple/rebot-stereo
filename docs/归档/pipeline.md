@@ -265,8 +265,8 @@ d_refined = clip(d_mono + corr, 0, nd-1)
 
 | 值 | 含义 |
 |---|---|
-| `refined` | 默认，单目骨架 + 双目低频残差 |
-| `fused` | 双目有效处用双目，空洞用单目 |
+| `fused` | 默认（与 MuJoCo `fusion_mode:=fused` 一致）：双目有效处用双目，空洞用 refined 补 |
+| `refined` | 单目骨架 + 双目低频残差 |
 | `stereo` | 裸 SGBM，适合对比/调试 |
 
 ### 3.5 深度 → 三维
