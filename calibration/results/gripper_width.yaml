@@ -1,0 +1,38 @@
+# 夹爪开口宽度标定 — 2026-12-03
+# 测量：两指爪内侧净开口（mm，卡尺），电机位置取 /rebotarm/gripper/state 的实际值
+# 机械臂姿态：j2=-0.301 j3=-0.468 j4=0.127（悬空）
+data:
+  - {p_rad: -0.0143, w_mm: 5.0}
+  - {p_rad: -0.905,  w_mm: 18.0}
+  - {p_rad: -1.906,  w_mm: 39.0}
+  - {p_rad: -2.904,  w_mm: 56.0}
+  - {p_rad: -3.903,  w_mm: 69.0}
+  - {p_rad: -4.905,  w_mm: 85.0}
+
+fit_linear:
+  # w(mm) = a * p(rad) + b
+  a: -16.545
+  b: 5.247
+  rms_mm: 1.83
+  inverse: "p = (5.247 - w_mm) / 16.545"
+
+fit_quadratic:
+  a: -0.506
+  b: -19.026
+  c: 3.633
+  rms_mm: 1.38
+
+# 抓取节点参数（executor_node.py / pick_and_place.launch.py）
+recommended:
+  gripper_close_position: 0.0
+  gripper_width_at_close: 0.005
+  gripper_open_position: -4.95
+  gripper_width_at_open: 0.086
+  min_grasp_width: 0.005
+  max_grasp_width: 0.086
+
+notes:
+  - 全闭时两指爪之间仍有约 5 mm 净间隙（机械限位/指爪形状），因此最小可抓宽度约 5 mm。
+  - 全开实际约 86 mm；指令 -5.0 rad 时电机实测停在 -4.905 rad。
+  - MIT 位置控制有约 0.09 rad 静差，宽度换算一律用实际位置而非指令位置。
+  - 测量误差约 ±2 mm，是当前精度的主要限制。
