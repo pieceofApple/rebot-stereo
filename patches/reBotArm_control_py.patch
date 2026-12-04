@@ -1,0 +1,97 @@
+diff --git a/config/rebotarm_dm.yaml b/config/rebotarm_dm.yaml
+index 6e18426..dae6d11 100644
+--- a/config/rebotarm_dm.yaml
++++ b/config/rebotarm_dm.yaml
+@@ -122,8 +122,9 @@ joints:
+     model: "4310"
+     vendor: "damiao"
+     MIT:
+-      kp: 8.0
+-      kd: 1.0
++      # 夹爪只需要小夹持力：kp 从 8 降到 2（力矩≈kp*位置误差）
++      kp: 2.0
++      kd: 0.5
+     POS_VEL:
+       vel_kp: 0.0008
+       vel_ki: 0.002
+diff --git a/reBotArm_control_py/actuator/rebotarm.py b/reBotArm_control_py/actuator/rebotarm.py
+index 3c6be3e..d440f65 100644
+--- a/reBotArm_control_py/actuator/rebotarm.py
++++ b/reBotArm_control_py/actuator/rebotarm.py
+@@ -29,6 +29,7 @@
+ """
+ from __future__ import annotations
+ 
++import os
+ import threading
+ import time
+ from dataclasses import dataclass
+@@ -109,7 +110,9 @@ def load_cfg(hw_yaml: str | None = None) -> dict:
+ 
+     return {
+         "name": data.get("name", "reBotArm"),
+-        "channel": data.get("channel", "/dev/ttyACM0"),
++        "channel": os.environ.get(
++            "REBOT_ARM_CHANNEL", data.get("channel", "/dev/ttyACM0")
++        ),
+         "rate": float(data.get("rate", 500.0)),
+         "groups": data.get("groups", {}),
+         "joints": joints,
+diff --git a/urdf/DM/urdf/ReBot_Arm_DM.urdf b/urdf/DM/urdf/ReBot_Arm_DM.urdf
+index a3ed1d9..1650158 100644
+--- a/urdf/DM/urdf/ReBot_Arm_DM.urdf
++++ b/urdf/DM/urdf/ReBot_Arm_DM.urdf
+@@ -91,7 +91,7 @@
+     <parent link="base_link" />
+     <child link="link1" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
++    <limit lower="-2.5307" upper="2.5307" effort="27" velocity="50" />
+   </joint>
+   <link name="link2">
+     <inertial>
+@@ -139,7 +139,7 @@
+     <parent link="link1" />
+     <child link="link2" />
+     <axis xyz="0 0 -1" />
+-    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
++    <limit lower="-2.9671" upper="0.05" effort="27" velocity="50" />
+   </joint>
+   <link name="link3">
+     <inertial>
+@@ -187,7 +187,7 @@
+     <parent link="link2" />
+     <child link="link3" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
++    <limit lower="-3.1416" upper="0.05" effort="27" velocity="50" />
+   </joint>
+   <link name="link4">
+     <inertial>
+@@ -235,7 +235,7 @@
+     <parent link="link3" />
+     <child link="link4" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
++    <limit lower="-1.3963" upper="1.5708" effort="7" velocity="200" />
+   </joint>
+   <link name="link5">
+     <inertial>
+@@ -276,7 +276,7 @@
+     <parent link="link4" />
+     <child link="link5" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-1.57" upper="1.57" effort="7" velocity="200" />
++    <limit lower="-1.5708" upper="1.5708" effort="7" velocity="200" />
+   </joint>
+   <link name="link6">
+     <inertial>
+@@ -310,7 +310,7 @@
+     <parent link="link5" />
+     <child link="link6" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
++    <limit lower="-1.80" upper="1.80" effort="7" velocity="200" />
+   </joint>
+   <link name="end_link">
+     <inertial>

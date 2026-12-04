@@ -1,0 +1,246 @@
+diff --git a/src/rebotarm_bringup/config/rebotarm_hardware.yaml b/src/rebotarm_bringup/config/rebotarm_hardware.yaml
+index 159a143..d14b20a 100644
+--- a/src/rebotarm_bringup/config/rebotarm_hardware.yaml
++++ b/src/rebotarm_bringup/config/rebotarm_hardware.yaml
+@@ -14,7 +14,10 @@ models:
+       urdf_path: package://rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
+       end_effector_frame: end_link
+       channel: /dev/ttyACM0
+-      rate: 500
++      # 100 Hz keeps the ESP32 mcu-serial bridge (921600 baud) well within
++      # its UART budget. 500 Hz saturated the link and it eventually stopped
++      # replying until the bridge was power-cycled.
++      rate: 100
+       groups:
+         arm:
+           joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+@@ -25,6 +28,8 @@ models:
+           open: -5.0
+           close: 0.0
+       control:
++        # Keep pos_vel: MIT gravity feed-forward tripped joint2's protection
++        # immediately at startup on this arm, so pos_vel is the safe default.
+         arm_control_mode: posvel
+         mit_kp: [120.0, 120.0, 120.0, 18.0, 18.0, 18.0]
+         mit_kd: [8.0, 8.0, 8.0, 2.0, 2.0, 2.0]
+diff --git a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf b/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
+index 22a3715..b867458 100644
+--- a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
++++ b/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
+@@ -106,7 +106,7 @@
+     <parent link="base_link" />
+     <child link="link1" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
++    <limit lower="-2.5307" upper="2.5307" effort="27" velocity="50" />
+   </joint>
+   <link name="link2">
+     <inertial>
+@@ -154,7 +154,7 @@
+     <parent link="link1" />
+     <child link="link2" />
+     <axis xyz="0 0 -1" />
+-    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
++    <limit lower="-2.9671" upper="0.05" effort="27" velocity="50" />
+   </joint>
+   <link name="link3">
+     <inertial>
+@@ -202,7 +202,7 @@
+     <parent link="link2" />
+     <child link="link3" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-3.14" upper="0" effort="27" velocity="50" />
++    <limit lower="-3.1416" upper="0.05" effort="27" velocity="50" />
+   </joint>
+   <link name="link4">
+     <inertial>
+@@ -250,7 +250,7 @@
+     <parent link="link3" />
+     <child link="link4" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
++    <limit lower="-1.3963" upper="1.5708" effort="7" velocity="200" />
+   </joint>
+   <link name="link5">
+     <inertial>
+@@ -291,7 +291,7 @@
+     <parent link="link4" />
+     <child link="link5" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-1.57" upper="1.57" effort="7" velocity="200" />
++    <limit lower="-1.5708" upper="1.5708" effort="7" velocity="200" />
+   </joint>
+   <link name="link6">
+     <inertial>
+@@ -325,7 +325,10 @@
+     <parent link="link5" />
+     <child link="link6" />
+     <axis xyz="0 0 1" />
+-    <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
++    <!-- Physical wrist-roll stop is constrained by the cable/camera mount;
++         the vendor URDF's +/-3.14 is optimistic and caused a stall at -1.95.
++         Keep planning inside the verified safe range. -->
++    <limit lower="-1.80" upper="1.80" effort="7" velocity="200" />
+   </joint>
+   <link name="end_link">
+     <inertial>
+diff --git a/src/rebotarm_moveit_config/config/rebotarm.srdf b/src/rebotarm_moveit_config/config/rebotarm.srdf
+index 3a6968c..9a02919 100644
+--- a/src/rebotarm_moveit_config/config/rebotarm.srdf
++++ b/src/rebotarm_moveit_config/config/rebotarm.srdf
+@@ -42,4 +42,6 @@
+   <disable_collisions link1="finger_left_link" link2="gripper_tcp" reason="Never"/>
+   <disable_collisions link1="finger_right_link" link2="gripper_tcp" reason="Never"/>
+   <disable_collisions link1="finger_left_link" link2="finger_right_link" reason="Never"/>
++  <disable_collisions link1="link2" link2="link4" reason="Never"/>
++  <disable_collisions link1="link2" link2="link5" reason="Never"/>
+ </robot>
+diff --git a/src/rebotarm_moveit_config/launch/moveit_launch_common.py b/src/rebotarm_moveit_config/launch/moveit_launch_common.py
+index c5de156..53fe551 100644
+--- a/src/rebotarm_moveit_config/launch/moveit_launch_common.py
++++ b/src/rebotarm_moveit_config/launch/moveit_launch_common.py
+@@ -22,8 +22,14 @@ def apply_rviz_urdf_compat(moveit_config):
+ 
+ def moveit_parameters(moveit_config):
+     parameters = moveit_config.to_dict()
++    # Encoder offsets on this arm leave joint2/joint3 a few milli-radians past
++    # their URDF upper bound (0.0).  Allow the pipeline to clamp such small
++    # violations instead of aborting planning.
++    parameters["start_state_max_bounds_error"] = 0.05
+     ompl = parameters.setdefault("ompl", {})
+     ompl["planning_plugin"] = "ompl_interface/OMPLPlanner"
++    # The CheckStartStateBounds adapter reads this from the OMPL namespace.
++    ompl["start_state_max_bounds_error"] = 0.05
+ 
+     if os.environ.get("ROS_DISTRO") == "humble":
+         ompl["request_adapters"] = " ".join(
+diff --git a/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py b/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
+index c613496..3214b1f 100644
+--- a/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
++++ b/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
+@@ -82,6 +82,16 @@ class HardwareManager:
+ 
+         self._gc_model = load_robot_model()
+         self._gc_data = self._gc_model.createData()
++        # URDF joint limits for the arm joints.  Used to reject targets that
++        # would drive a joint into its mechanical stop (which stalls the motor
++        # and trips its over-temperature / over-load protection).
++        n_arm = len(self.joint_names)
++        self._joint_lower = np.asarray(
++            self._gc_model.lowerPositionLimit[:n_arm], dtype=np.float64
++        )
++        self._joint_upper = np.asarray(
++            self._gc_model.upperPositionLimit[:n_arm], dtype=np.float64
++        )
+         self._gc_compute_generalized_gravity = compute_generalized_gravity
+         gc_runtime = runtime_config["gravity_compensation"]
+         self._gravity_comp_kp = np.array(gc_runtime["kp"], dtype=np.float64)
+@@ -112,6 +122,10 @@ class HardwareManager:
+     def joint_names(self) -> list[str]:
+         return list(self._arm_group.joint_names)
+ 
++    def joint_limits(self) -> tuple[np.ndarray, np.ndarray]:
++        """URDF position limits for the arm joints."""
++        return self._joint_lower.copy(), self._joint_upper.copy()
++
+     @property
+     def gripper_joint_names(self) -> list[str]:
+         if self.model_name == "dm":
+@@ -733,8 +747,15 @@ class HardwareManager:
+             self._arm_group.mode_pos_vel()
+         self._arm_group.enable()
+         if self.has_gripper:
++            # A mode-switch ACK can be starved by the 100 Hz feedback polling on
++            # the mcu-serial bridge.  The motor keeps its previous mode, so a
++            # failed confirmation must not abort enabling the whole arm
++            # (observed 2026-12-04: arm group enabled, gripper ack timed out).
+             if not self._gripper_group.mode_mit():
+-                raise RuntimeError("gripper did not enter mit mode")
++                print(
++                    "[configure_groups_for_endpos] warning: gripper MIT mode "
++                    "not confirmed; continuing with the existing mode"
++                )
+             self._gripper_group.enable()
+ 
+     @_locked
+diff --git a/src/rebotarmcontroller/rebotarmcontroller/rebotarm_controller.py b/src/rebotarmcontroller/rebotarmcontroller/rebotarm_controller.py
+index 3522885..769eaf6 100644
+--- a/src/rebotarmcontroller/rebotarmcontroller/rebotarm_controller.py
++++ b/src/rebotarmcontroller/rebotarmcontroller/rebotarm_controller.py
+@@ -4,7 +4,7 @@ import rclpy
+ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+ from rclpy.executors import MultiThreadedExecutor
+ from rclpy.node import Node
+-from rclpy.qos import qos_profile_sensor_data
++from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
+ 
+ from .hardware_manager import HardwareManager
+ from .motor_passthrough import MotorPassthrough
+@@ -19,7 +19,7 @@ class reBotArmController(Node):
+ 
+         self.reentrant_group = ReentrantCallbackGroup()
+         self.slow_group = MutuallyExclusiveCallbackGroup()
+-        self.sensor_qos = qos_profile_sensor_data
++        self.sensor_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
+ 
+         self.declare_parameter("hardware_config", "")
+         self.declare_parameter("model", "")
+diff --git a/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py b/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
+index 47f92b2..e6661b4 100644
+--- a/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
++++ b/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
+@@ -158,6 +158,22 @@ class ArmActions:
+             result.error_string = "point positions length must match joint_names"
+             return result
+ 
++        lower, upper = self._hardware.joint_limits()
++        for target in targets:
++            outside = (target < lower - 1e-6) | (target > upper + 1e-6)
++            if np.any(outside):
++                bad = ", ".join(
++                    f"{name}={value:+.3f} outside [{lo:+.3f}, {hi:+.3f}]"
++                    for name, value, lo, hi, out in zip(
++                        self._hardware.joint_names, target, lower, upper, outside
++                    )
++                    if out
++                )
++                goal_handle.abort()
++                result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
++                result.error_string = f"target outside URDF limits: {bad}"
++                return result
++
+         try:
+             self._hardware.begin_trajectory_stream()
+             self._node.publish_arm_status()
+@@ -219,6 +235,31 @@ class ArmActions:
+                         break
+                     time.sleep(0.02)
+ 
++            # Do not report success unless the arm actually reached the final
++            # target.  A stalled/faulted motor used to leave the goal marked
++            # successful while the joint was still far away.
++            final_target = targets[-1].copy()
++            tolerance = 0.05  # rad
++            settle_deadline = time.monotonic() + 1.0
++            positions = self._hardware.get_joint_positions()
++            while time.monotonic() < settle_deadline:
++                positions = self._hardware.get_joint_positions()
++                if np.max(np.abs(final_target - positions)) <= tolerance:
++                    break
++                time.sleep(0.05)
++            residual = final_target - positions
++            if np.max(np.abs(residual)) > tolerance:
++                self._hardware.hold_current_position()
++                goal_handle.abort()
++                result.error_code = (
++                    FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
++                )
++                result.error_string = (
++                    "joint target not reached: "
++                    f"residual={[round(float(v), 3) for v in residual]}"
++                )
++                return result
++
+         except Exception as exc:
+             self._hardware.hold_current_position()
+             goal_handle.abort()

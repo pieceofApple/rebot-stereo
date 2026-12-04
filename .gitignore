@@ -9,6 +9,10 @@ output/
 *.onnx
 depth/models/*.onnx
 calibration/stereo_capture_*/
+calibration/handeye/
+.handeye/
+out/
+docs/.~lock.*
 .DS_Store
 # HGGD tools
 tools/hggd/vendor/*.pth
