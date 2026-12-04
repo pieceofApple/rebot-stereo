@@ -18,6 +18,7 @@ Logs are tagged ``[EXEC][STEP]`` so a failed run can be traced step by step.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -92,8 +93,22 @@ class GraspExecutor(Node):
         self.declare_parameter("approach_column", 0)
         self.declare_parameter("closing_column", 1)
         self.declare_parameter("rotation_signs", [1.0, 1.0, 1.0])
+        # Parallel fingers are symmetric: flipping the closing axis 180 deg is
+        # the same physical grasp but yields the other IK branch (often the
+        # only one inside the real wrist-roll range).
+        self.declare_parameter("flip_closing", False)
+        # Optional grasp re-orientation: tilt the approach to a chosen angle
+        # below horizontal (deg) while keeping the detected finger-closing
+        # direction.  -1 keeps the perception output unchanged.
+        self.declare_parameter("approach_tilt_deg", -1.0)
+        # Fix the approach azimuth (deg) instead of using the detected one;
+        # the arm cannot reach every 6-DoF yaw, this keeps poses feasible.
+        self.declare_parameter("approach_azimuth_deg", -999.0)
+        self.declare_parameter("closing_azimuth_deg", -999.0)
+        # Raise/lower the grasp contact point (m) to trade table clearance.
+        self.declare_parameter("grasp_z_offset", 0.0)
         self.declare_parameter("min_grasp_width", 0.005)
-        self.declare_parameter("max_grasp_width", 0.090)
+        self.declare_parameter("max_grasp_width", 0.086)
         # Coarse workspace guard in base_link. Keep it generous; it only
         # rejects obviously bad poses (e.g. below the table or behind the arm).
         self.declare_parameter("workspace_min", [-1.0, -1.0, -0.05])
@@ -137,10 +152,10 @@ class GraspExecutor(Node):
         self.declare_parameter("detach_after_lift", True)
 
         # gripper
-        self.declare_parameter("gripper_open_position", -5.0)
+        self.declare_parameter("gripper_open_position", -4.95)
         self.declare_parameter("gripper_close_position", 0.0)
-        self.declare_parameter("gripper_width_at_open", 0.090)
-        self.declare_parameter("gripper_width_at_close", 0.0)
+        self.declare_parameter("gripper_width_at_open", 0.086)
+        self.declare_parameter("gripper_width_at_close", 0.005)
         self.declare_parameter("gripper_open_margin", 0.02)
         self.declare_parameter("gripper_close_mode", "force")  # force | position
         self.declare_parameter("gripper_close_squeeze", 0.002)
@@ -285,7 +300,7 @@ class GraspExecutor(Node):
             time.sleep(0.02)
         return future.result()
 
-    def _call_trigger(self, client, label: str, timeout: float = 5.0):
+    def _call_trigger(self, client, label: str, timeout: float = 30.0):
         if not client.wait_for_service(timeout_sec=timeout):
             raise RuntimeError("%s service not available" % label)
         self._log(label.upper(), "calling")
@@ -414,6 +429,8 @@ class GraspExecutor(Node):
         signs = [float(x) for x in self._p("rotation_signs")]
         if len(signs) != 3:
             raise RuntimeError("rotation_signs must have three entries")
+        if bool(self._p("flip_closing")):
+            signs[1] = -signs[1]
         cols = [signs[i] * T_base_grasp[:3, idx] for i, idx in enumerate((ac, cc, third))]
         R_end = np.column_stack(cols)
         # re-orthonormalise in case the grasp matrix has small numerical noise
@@ -424,7 +441,42 @@ class GraspExecutor(Node):
         approach = T_base_grasp[:3, ac].copy()
         approach /= max(np.linalg.norm(approach), 1e-9)
 
+        tilt_deg = float(self._p("approach_tilt_deg"))
+        if tilt_deg >= 0.0:
+            # Re-orient the approach to `tilt_deg` below horizontal while
+            # preserving the detected closing (finger) direction.  The
+            # fingers point along local +x (approach); local y closes.
+            az_fix = float(self._p("approach_azimuth_deg"))
+            az = (math.radians(az_fix) if az_fix > -999.0
+                  else math.atan2(approach[1], approach[0]))
+            phi = math.radians(min(tilt_deg, 89.0))
+            a = np.array([math.cos(phi) * math.cos(az),
+                          math.cos(phi) * math.sin(az),
+                          -math.sin(phi)])
+            c = signs[1] * T_base_grasp[:3, cc].copy()
+            c[2] = 0.0
+            if np.linalg.norm(c) < 1e-6:
+                c = np.array([1.0, 0.0, 0.0])
+            c /= np.linalg.norm(c)
+            c = c - np.dot(c, a) * a
+            c /= max(np.linalg.norm(c), 1e-9)
+            caz = float(self._p("closing_azimuth_deg"))
+            if caz > -999.0:
+                c = np.array([math.cos(math.radians(caz)),
+                              math.sin(math.radians(caz)), 0.0])
+                c = c - np.dot(c, a) * a
+                c /= max(np.linalg.norm(c), 1e-9)
+            t = np.cross(a, c)
+            R_end = np.column_stack([a, c, t])
+            approach = a
+            self._log(
+                "TILT",
+                "approach_tilt=%.1f deg -> a=[%+.3f, %+.3f, %+.3f]"
+                % (tilt_deg, a[0], a[1], a[2]),
+            )
+
         p_grasp = T_base_grasp[:3, 3].copy()
+        p_grasp[2] += float(self._p("grasp_z_offset"))
         finger_offset = float(self._p("finger_offset"))
         p_tcp = p_grasp + approach * finger_offset
         p_pre = p_tcp - approach * float(self._p("pre_grasp_clearance"))

@@ -21,6 +21,7 @@ def generate_launch_description():
         DeclareLaunchArgument("exclude_gripper", default_value="true"),
         DeclareLaunchArgument("gripper_roi", default_value="0.50,0.68,1.00,1.00"),
         DeclareLaunchArgument("drop_border", default_value="true"),
+        DeclareLaunchArgument("target_point", default_value=""),
         DeclareLaunchArgument("hggd_python", default_value=""),
         DeclareLaunchArgument("hggd_script", default_value=""),
         DeclareLaunchArgument("tf_fallback_latest", default_value="true"),
@@ -64,6 +65,7 @@ def generate_launch_description():
                 "drop_border": ParameterValue(
                     LaunchConfiguration("drop_border"), value_type=bool
                 ),
+                "target_point": LaunchConfiguration("target_point"),
                 "hggd_python": LaunchConfiguration("hggd_python"),
                 "hggd_script": LaunchConfiguration("hggd_script"),
                 "tf_fallback_latest": ParameterValue(

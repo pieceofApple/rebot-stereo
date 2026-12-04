@@ -25,6 +25,7 @@ setup(
         "console_scripts": [
             "grasp_bridge = rebot_stereo_grasp.bridge_node:main",
             "grasp_executor = rebot_stereo_grasp.executor_node:main",
+            "stereo_camera = rebot_stereo_grasp.camera_node:main",
         ],
     },
 )

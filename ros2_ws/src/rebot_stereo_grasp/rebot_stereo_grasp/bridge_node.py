@@ -73,6 +73,9 @@ class GraspBridge(Node):
         self.declare_parameter("exclude_gripper", True)
         self.declare_parameter("gripper_roi", "0.50,0.68,1.00,1.00")
         self.declare_parameter("drop_border", True)
+        # Optional operator-selected object point in normalized image coords
+        # ("u,v"); empty = automatic ranking.
+        self.declare_parameter("target_point", "")
         self.declare_parameter("hggd_script", "")
         self.declare_parameter("hggd_python", "")
         self.declare_parameter("hggd_timeout", 180.0)
@@ -225,9 +228,12 @@ class GraspBridge(Node):
         if bool(self._p("exclude_gripper")):
             roi = str(self._p("gripper_roi") or "").strip()
             if roi:
-                cmd += ["--exclude-roi", roi]
+                cmd += ["--exclude-instances-roi", roi]
         if bool(self._p("drop_border")):
             cmd.append("--drop-border")
+        tp = str(self._p("target_point") or "").strip()
+        if tp:
+            cmd += ["--target-point", tp]
         proc = subprocess.run(
             cmd,
             cwd=str(root),
@@ -241,6 +247,24 @@ class GraspBridge(Node):
         with open(os.path.join(out_dir, "grasps.json")) as fp:
             data = json.load(fp)
         grasps = data.get("grasps") or []
+        if len(grasps) > 1:
+            # HGGD/geo poses are all built from the segment + depth cloud; the
+            # metric scale therefore already comes from SAM/depth.  For a thin
+            # bar the segment roi has a high aspect ratio, so prefer it.
+            def _elong(g):
+                r = g.get("roi") or [0, 0, 1, 1]
+                w = max(1.0, abs(float(r[2]) - float(r[0])))
+                h = max(1.0, abs(float(r[3]) - float(r[1])))
+                return max(w, h) / min(w, h)
+            # prefer a learned HGGD pose; only fall back to geometric
+            grasps.sort(
+                key=lambda g: (
+                    1 if str(g.get("source", "")).lower() == "hggd" else 0,
+                    float(g.get("score", 0.0)),
+                    _elong(g),
+                ),
+                reverse=True,
+            )
         return (grasps[0] if grasps else None), data
 
     # ------------------------------------------------------------------ #
@@ -316,6 +340,9 @@ class GraspBridge(Node):
                 return response
 
             pose, frame, T_base_cam = self._to_base(top)
+            # the wrist camera is rigid with the arm, so a pose measured a few
+            # seconds ago is still valid; stamp it now for the executor
+            pose.header.stamp = self.get_clock().now().to_msg()
             self._pose_pub.publish(pose)
             self._width_pub.publish(Float32(data=float(top["width"])))
             response.success = True
