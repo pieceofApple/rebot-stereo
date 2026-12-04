@@ -26,28 +26,43 @@ fused      ->  双目有效处取 SGBM + mono 低残差补洞（默认）
 
 ```text
 rebot-stereo/
-├── depth/                  # 左目立体 + 单目融合 + 点云 + 网页测量
-│   ├── camera_config.py    # 标定参数 / 分辨率换算 / 校正映射
-│   ├── mono_fusion.py      # 主程序：SGBM + DA2 + refined + 网页
-│   ├── web_measure.py      # 交互测量服务（点击/两点/YOLO/冻结）
-│   ├── web_ui.html         # 测量页面
-│   ├── pointcloud_3d.py    # 点云 + PLY 导出
-│   ├── depth_4views.py     # 四视图
-│   ├── cloud_utils.py      # 点云后处理
-│   ├── mjpeg_stream.py     # 简单 MJPEG 推流
-│   ├── stereo_fusion.py    # 半视差融合 / 公共视场
-│   ├── fused_views.py      # 实验：融合中心视图
-│   ├── main.py             # 旧版多窗口
-│   └── models/             # 单目 ONNX（不提交，见下载）
-├── bm_distance/            # BM 测距最小示例
-├── calibration/            # 采集 + 标定 + 标定结果
-├── yolo/                   # YOLO11n-seg 实例分割 + XYZ
-├── tools/hggd/             # HGGD：双目 -> 6-DoF 抓取（CPU / RK3588）
-├── ros2_ws/                # ROS 2 真机集成（HGGD -> reBotArm 驱动）
+├── depth/                  # 深度主链路：SGBM + 单目融合 + 点云 + 网页测量
+├── bm_distance/            # StereoBM 最小测距示例（验证相机/标定）
+├── calibration/            # 双目采集、内参/外参、手眼标定与结果
+├── yolo/                   # FastSAM / YOLO11n-seg / NanoTrack 模型与脚本
+├── tools/
+│   ├── hggd/               # HGGD 6-DoF 抓取检测（CPU / RK3588）
+│   └── grasp_servo/        # 真机抓取链路：FastSAM → 双 TRACK → MoveIt2 → HGGD
+├── ros2_ws/                # ROS 2 Jazzy 工作空间（相机 / 桥接 / 执行器）
+├── patches/                # 两个 third_party 子模块的本地修复补丁
+├── scripts/                # 模型下载、网页、机械臂启动与只读姿态
 ├── samples/                # 离线测试用双目图
-├── docs/                   # 效果图 / 选型与部署分析
-└── scripts/                # 下载模型 / 启动网页
+├── docs/                   # 当前文档 + docs/归档/ 历史文档
+├── .handeye/               # 运行时 FK 状态（state.json，已忽略）
+└── out/                    # 运行时输出图（servo_pick.png，已忽略）
 ```
+
+### 各目录说明
+
+| 目录 | 功能 | 关键内容 |
+|---|---|---|
+| `depth/` | 深度与测量主链路 | `mono_fusion.py` 主程序（SGBM + DepthAnythingV2 + fused/refined）；`camera_config.py` 内参/校正；`web_measure.py` + `web_ui.html` 网页测量；`pointcloud_3d.py`、`depth_4views.py`、`cloud_utils.py`、`mjpeg_stream.py`。`models/` 放单目 ONNX（不提交），`output/` 是输出。 |
+| `bm_distance/` | 最小 BM 测距 | `main.py`、`camera_config.py`、`README.md`，用来快速确认相机和标定能出深度。 |
+| `calibration/` | 标定与结果 | `capture_and_calibrate.py` 采集+标定；`calibration_code/` 标定板与采集脚本；`results/` 双目内参/外参、手眼 `t_end_cam.yaml`、`T_end_cam*.npy`、`gripper_width.yaml`、`hand_eye_*.json`；`handeye_server.py` 手眼采集服务；`HAND_EYE.md` 流程说明。`handeye/` 是本地采集图（已忽略）。 |
+| `yolo/` | 分割与跟踪模型 | 本地模型 `FastSAM-s.pt`（类无关分割）、`yolo11n-seg.pt`（实例分割），`main.py` 示例；`nanotrack/` 放 `bb.onnx` + `head.onnx`，供 `servo_node.py` 左右目跟踪。模型文件不提交。 |
+| `tools/hggd/` | 6-DoF 抓取检测 | `stereo_hggd.py` CLI（`--stereo-min-depth`、`--z-min`、`--fallback-2d`、`--width-bias`）；`hggd_core.py`；`export_onnx.py` / `convert_rknn.py`；`out*/` 是检测输出，`vendor/` 是上游代码。 |
+| `tools/grasp_servo/` | 真机抓取脚本 | `servo_node.py` 主脚本（`pick` / `trackobj` / `approach_obj` / `align_obj` / `grasp_now` / `status`）；`cam_web.py` 8080 六面板；`moveit_joint.py`、`joint_move.py`、`recover.py`、`state_writer.py`；`run.sh`、`ros2.sh`、`start_session.sh`、`stop_session.sh`、`scan_motors.sh`；`diagnostics/` 只规划探针与 `uv+深度` 换算。详见 `docs/grasp_servo_pipeline.md`。 |
+| `ros2_ws/` | ROS 2 真机集成 | `src/rebot_stereo_grasp/`：`camera_node.py`（相机+深度）、`bridge_node.py`（HGGD→base 位姿）、`executor_node.py`（抓取状态机）、`moveit_backend.py`、`geometry.py`、`launch/`；`third_party/`：官方驱动与 SDK 两个 submodule；`arm_bootstrap/sitecustomize.py`：让 SDK 走 `mcu-serial`；`test/`：dry-run / smoke / 全链路测试。`build/ install/ log/` 是构建产物。 |
+| `patches/` | 子模块修复 | `reBotArmController_ROS2.patch`、`reBotArm_control_py.patch`：`joint_states` QoS `RELIABLE`、URDF 限位、SRDF `disable_collisions` 等；`apply.sh` 在新克隆后应用，`README.md` 说明原因。 |
+| `scripts/` | 启动与下载 | `download_models.sh` 下载单目 ONNX；`run_web.sh` 起测量网页；`start_arm.sh` 扫描电机→只读姿态→使能→启动驱动；`read_arm_pose.py` 只读打印当前关节/末端。 |
+| `samples/` | 离线数据 | `stereo_capture_test.jpg`，用于 `mono_fusion.py --image` 离线验证。 |
+| `docs/` | 文档 | `grasp_servo_pipeline.md`：抓取链路、启动顺序、脚本用法、限位/保护、故障排查；`归档/`：早期选型、HGGD/RK3588、pipeline 等历史文档。 |
+| `.handeye/` | 运行时状态 | `state.json`（`state_writer.py` 写的关节+FK），已忽略。 |
+| `out/` | 运行时输出 | `servo_pick.png` 等，已忽略。 |
+
+> 以下内容不进 Git：`depth/models/*.onnx`、`yolo/FastSAM-s.pt`、
+> `yolo/nanotrack/*.onnx`、`calibration/handeye/`、`ros2_ws/{build,install,log}`、
+> `.handeye/`、`out/`。
 
 ## 环境
 
