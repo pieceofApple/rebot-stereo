@@ -273,6 +273,16 @@ def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
     return pred, stats
 
 
+def left_right_consistency(left, right, max_difference=2.0):
+    """Locate left pixels whose reverse match agrees, using pixel disparities."""
+    h, w = left.shape
+    xs = np.tile(np.arange(w, dtype=np.float32), (h, 1)) - left
+    ys = np.tile(np.arange(h, dtype=np.float32)[:, None], (1, w))
+    reverse = cv2.remap(right, xs, ys, cv2.INTER_NEAREST,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return (left > 0) & (reverse < 0) & (np.abs(left + reverse) < max_difference)
+
+
 def build_disparity(lr, rr, nd):
     """左目 SGBM + LR 一致性 + speckle/median。
 
@@ -305,14 +315,7 @@ def build_disparity(lr, rr, nd):
         rm = cv2.StereoSGBM_create(**right_params)
         dr = rm.compute(gr, gl).astype(np.float32) / 16.0
 
-    valid = dl > 0
-    h, w = gl.shape
-    d = dl.astype(np.float32) / 16.0
-    xs = np.tile(np.arange(w, dtype=np.float32), (h, 1)) - d
-    ys = np.tile(np.arange(h, dtype=np.float32)[:, None], (1, w))
-    wr = cv2.remap(dr, xs, ys, cv2.INTER_NEAREST,
-                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    valid = (dl > 0) & (wr < 0) & (np.abs(d + wr) < 2.0)
+    valid = left_right_consistency(dl.astype(np.float32) / 16.0, dr)
 
     f = dl.copy()
     f[~valid] = 0

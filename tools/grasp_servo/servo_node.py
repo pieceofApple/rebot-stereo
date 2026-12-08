@@ -69,33 +69,25 @@ from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from sensor_msgs.msg import JointState
-import pinocchio as pin
-import sys as _sys
-_sys.path.insert(0, "/workspace/ros2_ws/third_party/reBotArm_control_py")
-from reBotArm_control_py.kinematics.inverse_kinematics import solve_ik, IKParams
-URDF = "/workspace/ros2_ws/third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf"
+from pathlib import Path
 
-# calibrated end -> camera_optical (t_end_cam.yaml)
-R_EC = np.array([[0.010244, -0.585520, 0.810593],
-                 [-0.999491, -0.030496, -0.009398],
-                 [0.030223, -0.810084, -0.585534]])
-T_EC = np.array([-0.098817, 0.036413, 0.099021])
-L_TIP = 0.0356
+from visual_approach import L_TIP, R_EC, T_EC, StereoApproach
+
 # safe joint limits (from operator), rad
 SAFE_LIMITS = [(-2.5307, 2.5307), (-2.9671, 0.05), (-3.1416, 0.05),
                (-1.3963, 1.5708), (-1.5708, 1.5708), (-1.80, 1.80)]
-MODEL = "/workspace/yolo/FastSAM-s.pt"
+MODEL = str(Path(__file__).resolve().parents[2] / "yolo" / "FastSAM-s.pt")
 
 
-class Servo(Node):
-    def __init__(self):
+class Servo(StereoApproach, Node):
+    def __init__(self, stereo_prefix="/stereo", track_prefix="/servo"):
         super().__init__("servo")
         self.rgb = self.sd = self.K = None
-        self.create_subscription(Image, "/stereo/left/image_raw", self._rgb, qos_profile_sensor_data)
-        self.create_subscription(Image, "/stereo/depth_stereo", self._sd, qos_profile_sensor_data)
+        self.create_subscription(Image, stereo_prefix + "/left/image_raw", self._rgb, qos_profile_sensor_data)
+        self.create_subscription(Image, stereo_prefix + "/depth_stereo", self._sd, qos_profile_sensor_data)
         self.right = None
-        self.create_subscription(Image, "/stereo/right/image_raw", self._right, qos_profile_sensor_data)
-        self.create_subscription(CameraInfo, "/stereo/left/camera_info", self._k, qos_profile_sensor_data)
+        self.create_subscription(Image, stereo_prefix + "/right/image_raw", self._right, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, stereo_prefix + "/left/camera_info", self._k, qos_profile_sensor_data)
         self.buf = Buffer(); TransformListener(self.buf, self)
         self.move = ActionClient(self, MoveToPose, "/rebotarm/move_to_pose")
         self.ik_cli = self.create_client(MoveToPoseIK, "/rebotarm/move_to_pose_ik")
@@ -105,18 +97,18 @@ class Servo(Node):
         for _i in range(1, 7):
             self.create_subscription(
                 JointMotorState, "/rebotarm/joints/joint%d/state" % _i,
-                lambda m, i=_i: self.motor.__setitem__(i, (int(m.status_code), float(m.torque))),
+                lambda m, i=_i: self._motor_state(m, i),
                 qos_profile_sensor_data)
         self.jarm = ActionClient(self, FollowJointTrajectory, "/rebotarm/follow_joint_trajectory")
         self.q = None
-        self.track_pub = self.create_publisher(String, "/servo/track", 10)
-        self.trackr_pub = self.create_publisher(String, "/servo/track_r", 10)
+        self.track_pub = self.create_publisher(String, track_prefix + "/track", 10)
+        self.trackr_pub = self.create_publisher(String, track_prefix + "/track_r", 10)
         self.create_subscription(JointState, "/rebotarm/joint_states", self._js, qos_profile_sensor_data)
-        self.pin_model = pin.buildModelFromUrdf(URDF)
-        self.mdata = self.pin_model.createData()
-        self.fid = self.pin_model.getFrameId("end_link")
         self.grip = ActionClient(self, GripperCommand, "/rebotarm/gripper/command")
         self.model = None
+
+    def _motor_state(self, msg, index):
+        self.motor[index] = (int(msg.status_code), float(msg.torque))
 
     def _rgb(self, m):
         self.rgb = np.frombuffer(m.data, np.uint8).reshape(m.height, m.width, -1)[:, :, :3].copy()
@@ -253,61 +245,7 @@ class Servo(Node):
                 return False, i
         return True, -1
 
-    @staticmethod
-    def _quat_from_R(R):
-        tr = R[0, 0] + R[1, 1] + R[2, 2]
-        if tr > 0.0:
-            s = np.sqrt(tr + 1.0) * 2.0
-            w = 0.25 * s
-            x = (R[2, 1] - R[1, 2]) / s
-            y = (R[0, 2] - R[2, 0]) / s
-            z = (R[1, 0] - R[0, 1]) / s
-        elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-            s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
-            w = (R[2, 1] - R[1, 2]) / s
-            x = 0.25 * s
-            y = (R[0, 1] + R[1, 0]) / s
-            z = (R[0, 2] + R[2, 0]) / s
-        elif R[1, 1] > R[2, 2]:
-            s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
-            w = (R[0, 2] - R[2, 0]) / s
-            x = (R[0, 1] + R[1, 0]) / s
-            y = 0.25 * s
-            z = (R[1, 2] + R[2, 1]) / s
-        else:
-            s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
-            w = (R[1, 0] - R[0, 1]) / s
-            x = (R[0, 2] + R[2, 0]) / s
-            y = (R[1, 2] + R[2, 1]) / s
-            z = 0.25 * s
-        q = np.array([x, y, z, w], dtype=float)
-        return q / max(1e-9, np.linalg.norm(q))
-
-    def aim_quat(self, R, direction, max_ang=0.12):
-        """Quaternion that turns the tool +x axis toward `direction`.
-
-        Returns (quat, remaining_angle).  Only a small rotation is applied per
-        call so MoveIt can plan it safely and the eye-in-hand camera stays
-        usable.
-        """
-        a = R[:, 0] / max(1e-9, np.linalg.norm(R[:, 0]))
-        b = np.asarray(direction, dtype=float)
-        b = b / max(1e-9, np.linalg.norm(b))
-        c = np.cross(a, b)
-        s = float(np.linalg.norm(c))
-        d = float(np.dot(a, b))
-        ang = float(np.arctan2(s, d))
-        if ang < 1e-3:
-            return None, ang
-        axis = c / s
-        step = min(ang, max_ang)
-        K = np.array([[0.0, -axis[2], axis[1]],
-                      [axis[2], 0.0, -axis[0]],
-                      [-axis[1], axis[0], 0.0]])
-        Rd = np.eye(3) + np.sin(step) * K + (1.0 - np.cos(step)) * (K @ K)
-        return self._quat_from_R(Rd @ R), ang
-
-    def move_pose(self, pos, quat, dur=2.0):
+    def move_pose(self, pos, quat, dur=2.0, *, validate_plan=False):
         if not self.health():
             return False
         if self.q is not None:
@@ -364,7 +302,7 @@ class Servo(Node):
 
         # plan-only + inspect only when some joint is close to a stop;
         # otherwise plan+execute in one shot (fewer stop-and-go pauses).
-        precheck = False
+        precheck = validate_plan
         if self.q is not None:
             for i, (lo, hi) in enumerate(SAFE_LIMITS):
                 if min(self.q[i] - lo, hi - self.q[i]) < 0.15:
@@ -437,6 +375,12 @@ class Servo(Node):
             print("EXEC rejected"); return False
         er = gh2.get_result_async()
         rclpy.spin_until_future_complete(self, er, timeout_sec=30.0)
+        if not er.done():
+            cancel = gh2.cancel_goal_async()
+            rclpy.spin_until_future_complete(self, cancel, timeout_sec=2.0)
+            if validate_plan:
+                raise RuntimeError("MoveIt execution timed out; cancellation requested")
+            return False
         eres = er.result()
         if eres is None:
             print("EXEC no result"); return False
@@ -598,215 +542,6 @@ class Servo(Node):
         print("GRASP %s (effort %.2f, width %.1fmm)" % (
             "HELD" if held else "MISSED", float(c.effort), width))
         return held
-
-    def align_dist(self, bbox, stop_dist=0.05, tol=0.008, max_iter=30,
-                   hold=120.0, init_frame=None):
-        """Drive the object onto the gripper tool axis and `stop_dist` ahead of
-        the fingertip.  Offset = v - axis*stop_dist, applied via MoveIt2."""
-        for _ in range(60):
-            if self.K is not None and self.rgb is not None and self.right is not None:
-                break
-            self.spin(0.1)
-        if self.K is None or self.rgb is None or self.right is None:
-            print("missing camera data"); return False
-        fx, cx, cy = self.K[0, 0], self.K[0, 2], self.K[1, 2]
-        bbox = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
-        pr = cv2.TrackerNano_Params()
-        pr.backbone = "/workspace/yolo/nanotrack/bb.onnx"
-        pr.neckhead = "/workspace/yolo/nanotrack/head.onnx"
-        init_frame = self.rgb if init_frame is None else init_frame
-        tr = cv2.TrackerNano_create(pr); tr.init(init_frame, bbox)
-        B = 0.05996
-        d0 = fx * B / 0.20
-        tr_r = cv2.TrackerNano_create(pr)
-        tr_r.init(self.right, (int(bbox[0] - d0), int(bbox[1]), int(bbox[2]), int(bbox[3])))
-        print("ALIGN init bbox=%s target %.2fm on axis" % (str(bbox), stop_dist))
-        zs = []
-        fails = 0
-        reached = False
-        for it in range(max_iter):
-            self.spin(0.05)
-            ok, bbl = tr.update(self.rgb)
-            okr, bbr = tr_r.update(self.right)
-            x, y, bw, bh = bbl
-            xr, yr, wr, hr = bbr
-            try:
-                self.track_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (x, y, bw, bh)))
-                self.trackr_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (xr, yr, wr, hr)))
-            except Exception:
-                pass
-            if not ok:
-                print("it%d L track lost" % it); break
-            u, v = x + bw / 2.0, y + bh / 2.0
-            dx = u - (xr + wr / 2.0)
-            dy = v - (yr + hr / 2.0)
-            consistent = okr and abs(dy) < 0.4 * max(bh, 1) and abs(bw - wr) < 0.5 * max(bw, wr)
-            if consistent and dx > 2:
-                z = fx * B / dx
-            else:
-                x0, y0 = max(0, int(x)), max(0, int(y))
-                win = self.sd[y0:y0 + int(bh) + 1, x0:x0 + int(bw) + 1]
-                vals = win[(win > 0.05) & (win < 1.5)]
-                if vals.size < 20:
-                    print("it%d no depth" % it); continue
-                z = float(np.median(vals))
-            zs.append(z)
-            if len(zs) > 3: zs.pop(0)
-            z = float(np.median(zs))
-            Pcam = np.array([(u - cx) / fx * z, (v - cy) / self.K[1, 1] * z, z])
-            R, t, quat = self.end_pose()
-            Pbase = R @ (R_EC @ Pcam + T_EC) + t
-            axis = R[:, 0] / max(1e-9, np.linalg.norm(R[:, 0]))
-            Pgrip = t + axis * L_TIP
-            target_pt = Pgrip + axis * stop_dist
-            delta = Pbase - target_pt
-            dnorm = float(np.linalg.norm(delta))
-            vv = Pbase - Pgrip
-            axial = float(np.dot(vv, axis))
-            lat = float(np.linalg.norm(vv - axial * axis))
-            print("it%02d err=%.3f axial=%.3f lat=%.3f u=%.0f v=%.0f z=%.3f" % (
-                it, dnorm, axial, lat, u, v, z))
-            if dnorm <= tol:
-                print("ALIGNED at %.3f m on axis (err %.3f) -> STOP" % (axial, dnorm))
-                reached = True
-                break
-            qd, ang = self.aim_quat(R, vv)
-            quat_cmd = quat if qd is None else qd
-            step = min(dnorm, 0.03 if dnorm > 0.06 else (0.012 if dnorm > 0.02 else 0.006))
-            tgt = t + delta / dnorm * step
-            r = float(np.hypot(tgt[0], tgt[1]))
-            if r > 0.56 or r < 0.10 or tgt[2] < 0.03 or tgt[2] > 0.60:
-                print("UNREACHABLE target base=%s r=%.2f -> stop" % (np.round(tgt, 3).tolist(), r))
-                break
-            if not self.move_pose(tgt, quat_cmd):
-                fails += 1
-                print("   move fail (%d)" % fails)
-                if fails >= 3:
-                    print("too many failures -> stop"); break
-            else:
-                fails = 0
-        print("ALIGN done reached=%s" % reached)
-        if reached:
-            t0 = time.time()
-            while time.time() - t0 < hold:
-                self.spin(0.05)
-                ok, bbl = tr.update(self.rgb)
-                okr, bbr = tr_r.update(self.right)
-                x, y, bw, bh = bbl
-                xr, yr, wr, hr = bbr
-                try:
-                    self.track_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (x, y, bw, bh)))
-                    self.trackr_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (xr, yr, wr, hr)))
-                except Exception:
-                    pass
-            print("hold finished (no motion)")
-        return reached
-
-    def approach_dist(self, bbox, stop_dist=0.10, max_iter=40, hold=90.0,
-                      init_frame=None):
-        """Move straight along the gripper-axis-origin -> object line until the
-        fingertip is `stop_dist` from the object.  No absolute IK target: each
-        step is an offset from the current pose, turned into a MoveIt2 target."""
-        for _ in range(60):
-            if self.K is not None and self.rgb is not None and self.right is not None:
-                break
-            self.spin(0.1)
-        if self.K is None or self.rgb is None or self.right is None:
-            print("missing camera data"); return False
-        fx, cx, cy = self.K[0, 0], self.K[0, 2], self.K[1, 2]
-        bbox = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
-        pr = cv2.TrackerNano_Params()
-        pr.backbone = "/workspace/yolo/nanotrack/bb.onnx"
-        pr.neckhead = "/workspace/yolo/nanotrack/head.onnx"
-        init_frame = self.rgb if init_frame is None else init_frame
-        tr = cv2.TrackerNano_create(pr); tr.init(init_frame, bbox)
-        B = 0.05996
-        d0 = fx * B / 0.36
-        tr_r = cv2.TrackerNano_create(pr)
-        tr_r.init(self.right, (int(bbox[0] - d0), int(bbox[1]), int(bbox[2]), int(bbox[3])))
-        print("APPROACH init bbox=%s stop=%.2fm" % (str(bbox), stop_dist))
-        zs = []
-        fails = 0
-        reached = False
-        for it in range(max_iter):
-            self.spin(0.05)
-            ok, bbl = tr.update(self.rgb)
-            okr, bbr = tr_r.update(self.right)
-            x, y, bw, bh = bbl
-            xr, yr, wr, hr = bbr
-            try:
-                self.track_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (x, y, bw, bh)))
-                self.trackr_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (xr, yr, wr, hr)))
-            except Exception:
-                pass
-            if not ok:
-                print("it%d L track lost" % it); break
-            u, v = x + bw / 2.0, y + bh / 2.0
-            dx = u - (xr + wr / 2.0)
-            dy = v - (yr + hr / 2.0)
-            consistent = okr and abs(dy) < 0.4 * max(bh, 1) and abs(bw - wr) < 0.5 * max(bw, wr)
-            if consistent and dx > 2:
-                z = fx * B / dx
-            else:
-                x0, y0 = max(0, int(x)), max(0, int(y))
-                win = self.sd[y0:y0 + int(bh) + 1, x0:x0 + int(bw) + 1]
-                vals = win[(win > 0.05) & (win < 1.5)]
-                if vals.size < 20:
-                    print("it%d no depth" % it); continue
-                z = float(np.median(vals))
-            zs.append(z)
-            if len(zs) > 3: zs.pop(0)
-            z = float(np.median(zs))
-            Pcam = np.array([(u - cx) / fx * z, (v - cy) / self.K[1, 1] * z, z])
-            R, t, quat = self.end_pose()
-            Pbase = R @ (R_EC @ Pcam + T_EC) + t
-            axis = R[:, 0] / max(1e-9, np.linalg.norm(R[:, 0]))
-            Pgrip = t + axis * L_TIP
-            vec = Pbase - Pgrip
-            dist = float(np.linalg.norm(vec))
-            lat = float(np.linalg.norm(vec - np.dot(vec, axis) * axis))
-            # aim the tool axis at the object; without this the gripper only
-            # gets *close* to the object and the object ends up beside it.
-            qd, ang = self.aim_quat(R, vec)
-            quat_cmd = quat if qd is None else qd
-            print("it%02d dist=%.3f lat=%.3f aim=%.0fdeg u=%.0f v=%.0f z=%.3f dx=%.0f" % (
-                it, dist, lat, np.degrees(ang), u, v, z, dx))
-            if dist <= stop_dist and lat <= 0.025:
-                print("REACHED %.3f m, lateral %.3f m -> STOP" % (dist, lat))
-                reached = True
-                break
-            if dist <= stop_dist:
-                tgt = t                       # rotate in place to reduce lateral
-            else:
-                step = min(dist - stop_dist, 0.04 if dist > 0.20 else 0.02)
-                tgt = t + vec / dist * step
-            r = float(np.hypot(tgt[0], tgt[1]))
-            if r > 0.56 or r < 0.10 or tgt[2] < 0.05 or tgt[2] > 0.60:
-                print("UNREACHABLE target base=%s r=%.2f -> stop" % (np.round(tgt, 3).tolist(), r))
-                break
-            if not self.move_pose(tgt, quat_cmd):
-                fails += 1
-                print("   move fail (%d)" % fails)
-                if fails >= 3:
-                    print("too many failures -> stop"); break
-            else:
-                fails = 0
-        print("APPROACH done reached=%s" % reached)
-        if reached:
-            t0 = time.time()
-            while time.time() - t0 < hold:
-                self.spin(0.05)
-                ok, bbl = tr.update(self.rgb)
-                okr, bbr = tr_r.update(self.right)
-                x, y, bw, bh = bbl
-                xr, yr, wr, hr = bbr
-                try:
-                    self.track_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (x, y, bw, bh)))
-                    self.trackr_pub.publish(String(data="1,%.1f,%.1f,%.1f,%.1f" % (xr, yr, wr, hr)))
-                except Exception:
-                    pass
-            print("hold finished (no motion)")
-        return reached
 
     def servo(self, u_n, v_n, zoff=0.02, zdes=0.16, max_iter=60, final=True, bbox=None):
         for _ in range(40):
