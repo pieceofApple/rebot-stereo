@@ -249,6 +249,9 @@ class MoveItBackend:
                 "MoveIt planning failed for %s: %s %s"
                 % (label, result.error_code.val, result.error_code.message)
             )
+        guard = getattr(self.node, "_trajectory_guard", None)
+        if guard is not None:
+            guard(result.trajectory.joint_trajectory)
         points = len(result.trajectory.joint_trajectory.points)
         self.node.get_logger().info(
             "[MOVEIT][PLAN] %s ok points=%d" % (label, points)
@@ -263,11 +266,15 @@ class MoveItBackend:
         )
         if send is None or not send.accepted:
             raise RuntimeError("MoveIt ExecuteTrajectory goal rejected for %s" % label)
-        action_result = self._wait_future(
-            send.get_result_async(),
-            float(self._p("moveit_action_timeout")),
-            "execute " + label,
-        )
+        try:
+            action_result = self._wait_future(
+                send.get_result_async(),
+                float(self._p("moveit_action_timeout")),
+                "execute " + label,
+            )
+        except TimeoutError:
+            send.cancel_goal_async()
+            raise
         if action_result is None:
             raise RuntimeError("MoveIt execution timed out for %s" % label)
         error = action_result.result.error_code

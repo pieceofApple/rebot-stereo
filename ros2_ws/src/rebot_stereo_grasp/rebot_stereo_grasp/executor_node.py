@@ -32,6 +32,8 @@ from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Float32, String
+
+from .terminal_feedback import correct_position
 from std_srvs.srv import Trigger
 
 try:  # the executor can still dry-run without the driver messages
@@ -59,8 +61,14 @@ def _fmt(v) -> str:
 
 
 class GraspExecutor(Node):
-    def __init__(self) -> None:
-        super().__init__("grasp_executor")
+    def __init__(self, *, embedded=False, parameter_overrides=None, measure_end=None,
+                 motion_guard=None, trajectory_guard=None, on_motion=None) -> None:
+        super().__init__("grasp_executor", parameter_overrides=parameter_overrides)
+        self._embedded = embedded
+        self._measure_end = measure_end
+        self._motion_guard = motion_guard
+        self._trajectory_guard = trajectory_guard
+        self._on_motion = on_motion
         self._cb = ReentrantCallbackGroup()
         self._busy = False
         self._pose = None
@@ -193,14 +201,15 @@ class GraspExecutor(Node):
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
-        self.create_subscription(
-            PoseStamped, self._p("target_topic"), self._on_pose, qos,
-            callback_group=self._cb,
-        )
-        self.create_subscription(
-            Float32, self._p("width_topic"), self._on_width, qos,
-            callback_group=self._cb,
-        )
+        if not embedded:
+            self.create_subscription(
+                PoseStamped, self._p("target_topic"), self._on_pose, qos,
+                callback_group=self._cb,
+            )
+            self.create_subscription(
+                Float32, self._p("width_topic"), self._on_width, qos,
+                callback_group=self._cb,
+            )
         if JointMotorState is not None:
             self.create_subscription(
                 JointMotorState, self._p("gripper_state_topic"),
@@ -239,10 +248,11 @@ class GraspExecutor(Node):
             Trigger, self._p("enable_service"), callback_group=self._cb
         )
 
-        self.create_service(
-            Trigger, self._p("execute_service"), self._on_execute,
-            callback_group=self._cb,
-        )
+        if not embedded:
+            self.create_service(
+                Trigger, self._p("execute_service"), self._on_execute,
+                callback_group=self._cb,
+            )
 
         self._moveit = None
         if str(self._p("motion_backend")).lower() == "moveit":
@@ -328,6 +338,10 @@ class GraspExecutor(Node):
         if self._p("dry_run"):
             self._log(label, "DRY-RUN: not sending MoveToPose")
             return
+        if self._motion_guard is not None:
+            self._motion_guard(T)
+        if self._on_motion is not None:
+            self._on_motion(T[:3, 3])
         if self._moveit is not None:
             self._log(label, "MoveIt backend: planning and executing")
             self._moveit.plan_and_execute(label, T)
@@ -367,6 +381,8 @@ class GraspExecutor(Node):
         if self._p("dry_run"):
             self._log(label, "DRY-RUN: not sending GripperCommand")
             return None
+        if self._motion_guard is not None:
+            self._motion_guard()
         if not self._gripper_client.wait_for_server(timeout_sec=5.0):
             raise RuntimeError(
                 "%s action not available" % self._p("gripper_action")
@@ -540,6 +556,8 @@ class GraspExecutor(Node):
         self._log("VERIFY", "waiting %.0f ms after lift" % (delay * 1000.0))
         time.sleep(delay)
         if self._gripper_state is None:
+            if self._embedded and self._p("fail_on_verify"):
+                raise RuntimeError("no gripper feedback after lift")
             self._warn(
                 "VERIFY",
                 "no gripper state on %s; skipped post-lift check"
@@ -547,6 +565,8 @@ class GraspExecutor(Node):
             )
             return
         age = time.monotonic() - self._gripper_state_time
+        if self._embedded and self._p("fail_on_verify") and age > 1.0:
+            raise RuntimeError("stale gripper feedback after lift")
         pos = float(self._gripper_state.position)
         torque = float(self._gripper_state.torque)
         self._log(
@@ -642,6 +662,34 @@ class GraspExecutor(Node):
         pose.pose.orientation.w = qw
         return self._build_frames(pose, width)
 
+    def run_selected(self, pose, width):
+        """Execute exactly the candidate supplied by the hardware workflow."""
+        if not self._embedded or self._p("auto_detect"):
+            raise RuntimeError("selected target requires an embedded executor with auto_detect disabled")
+        self._on_pose(pose)
+        self._width = float(width)
+        if not np.isfinite(self._width):
+            raise RuntimeError("selected grasp width is invalid")
+        return self._run_sequence()
+
+    def _measured_refinement(self, desired, offset, label, duration):
+        def move(command):
+            self._checked_terminal_move(command, duration, label + "_CORRECT")
+
+        def report(attempt, error, correction):
+            self._log(label, f"visual sample {attempt}: error={error * 1000:.1f} mm "
+                      f"offset={_fmt(correction)} m")
+
+        return correct_position(desired, offset, move, self._measure_end, report)
+
+    def _checked_terminal_move(self, pose, duration, label):
+        point = pose[:3, 3]
+        if (not np.isfinite(pose).all() or
+                np.any(point < self._p("workspace_min")) or
+                np.any(point > self._p("workspace_max"))):
+            raise RuntimeError(f"{label} outside configured workspace")
+        self._send_move(pose, duration, label)
+
     def _run_sequence(self):
         self._log("BEGIN", "dry_run=%s" % self._p("dry_run"))
 
@@ -704,9 +752,11 @@ class GraspExecutor(Node):
             "open to %.1f mm -> motor %.3f rad"
             % (open_width * 1000.0, open_pos),
         )
-        self._send_gripper(
+        opened = self._send_gripper(
             open_pos, float(self._p("gripper_max_effort")), "OPEN"
         )
+        if self._embedded and not self._p("dry_run") and not opened.reached_goal:
+            raise RuntimeError("gripper did not reach the requested opening")
 
         self._send_move(
             frames["pre"], float(self._p("move_duration")), "PRE_GRASP"
@@ -714,9 +764,19 @@ class GraspExecutor(Node):
         if self._p("refine_at_pregrasp") and not self._p("dry_run"):
             frames = self._refine_target(frames, width)
             self._publish_debug(frames, self._pose.header.stamp)
-        self._send_move(
-            frames["end"], float(self._p("approach_duration")), "APPROACH"
-        )
+        offset = np.zeros(3)
+        visual_feedback = self._measure_end is not None and not self._p("dry_run")
+        if visual_feedback:
+            offset = self._measured_refinement(
+                frames["pre"], offset, "PRE_GRASP_VISUAL", float(self._p("approach_duration"))
+            )
+        advance = frames["end"].copy()
+        advance[:3, 3] += offset
+        self._checked_terminal_move(advance, float(self._p("approach_duration")), "APPROACH")
+        if visual_feedback:
+            offset = self._measured_refinement(
+                frames["end"], offset, "BEFORE_CLOSE_VISUAL", float(self._p("approach_duration"))
+            )
 
         close_result = None
         mode = str(self._p("gripper_close_mode")).lower()
@@ -759,6 +819,8 @@ class GraspExecutor(Node):
             elif close_result.stalled:
                 self._log("VERIFY", "gripper stalled on an object (expected contact)")
             elif not close_result.reached_goal:
+                if self._embedded and self._p("fail_on_empty_close"):
+                    raise RuntimeError("gripper close returned neither contact nor a reached goal")
                 self._warn(
                     "VERIFY",
                     "gripper neither reached the target nor stalled; "
@@ -773,9 +835,9 @@ class GraspExecutor(Node):
         if self._moveit is not None and not self._p("dry_run"):
             self._moveit.attach_object(frames["grasp"][:3, 3], width)
 
-        self._send_move(
-            frames["lift"], float(self._p("lift_duration")), "LIFT"
-        )
+        lift = frames["lift"].copy()
+        lift[:3, 3] += offset
+        self._checked_terminal_move(lift, float(self._p("lift_duration")), "LIFT")
         if not self._p("dry_run"):
             settle = max(0.0, float(self._p("lift_settle")))
             if settle > 0.0:
