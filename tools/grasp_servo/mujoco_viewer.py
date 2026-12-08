@@ -22,7 +22,9 @@ from mujoco_gemini import GEMINI_VISUAL_GROUP
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="scene.mjb produced by mujoco_approach.py --gui")
-    parser.add_argument("--focus-wrist", action="store_true", help="Open a close-up tracked view of the B601 wrist")
+    view = parser.add_mutually_exclusive_group()
+    view.add_argument("--focus-wrist", action="store_true", help="Open a close-up tracked view of the B601 wrist")
+    view.add_argument("--focus-bench", action="store_true", help="Open a closer view of the workbench objects")
     args = parser.parse_args()
     rclpy.init()
     node = Node("b601_native_viewer")
@@ -50,6 +52,11 @@ def main():
                     viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
                     viewer.cam.trackbodyid = model.body("end_link").id
                     viewer.cam.distance = 0.48
+                if args.focus_bench:
+                    viewer.cam.lookat[:] = model.geom("worktop").pos + [0., 0., 0.06]
+                    viewer.cam.distance = 0.88
+                    viewer.cam.azimuth = 120
+                    viewer.cam.elevation = -39
                 viewer.opt.geomgroup[3] = 0
                 viewer.opt.geomgroup[GEMINI_VISUAL_GROUP] = 1
             while viewer.is_running() and rclpy.ok():

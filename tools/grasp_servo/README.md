@@ -95,7 +95,7 @@ export ROS_DOMAIN_ID=73 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 
 ## 完整抓取与 MuJoCo 三维查看器
 
-完整模式使用 [rebot-mujoco 分支](https://gitea.nstar.ltd/Antonio/rebot/src/branch/rebot-mujoco) 的三维状态镜像方式和 MoveIt2 配置。仿真从观察关节位开始，执行 FastSAM 选目标、双目 NanoTrack 逼近和对中、FastSAM 复测、HGGD 候选检测、张爪、预抓取、接近、闭爪、抬升和验证。对于仿真球体，融合深度和球半径用于估计球心，HGGD 排序用于选择夹爪闭合方向，最终位姿受桌面侧夹姿态约束。MuJoCo 检测到连续双侧指垫接触后启用夹持约束，验证抬升高度及物体相对夹爪的位移。这个流程使用运动学驱动的仿真手臂，MoveIt2 使用机器人自身碰撞模型。
+完整模式使用 [rebot-mujoco 分支](https://gitea.nstar.ltd/Antonio/rebot/src/branch/rebot-mujoco) 的三维状态镜像方式和 MoveIt2 配置。仿真从观察关节位开始，执行 FastSAM 选目标、双目 NanoTrack 逼近和对中、FastSAM 复测、HGGD 候选检测、张爪、预抓取、接近、闭爪、抬升和验证。对于仿真球体，融合深度和球半径用于估计球心，HGGD 排序用于选择夹爪闭合方向，最终位姿受桌面侧夹姿态约束。MuJoCo 检测到连续双侧指垫接触后启用夹持约束，验证抬升高度及物体相对夹爪的位移。手臂使用运动学驱动，桌面与非目标物体同步到 MoveIt2 规划场景。MuJoCo 在执行前采样检查轨迹，并在执行中检查接触，包括夹爪、相机外壳和目标物体。
 
 在同一个图形桌面的三个终端中使用相同的 ROS 域。完整模式需要 NanoTrack 权重、ONNX Runtime、Depth Anything V2、FastSAM 和 HGGD 权重。
 
@@ -122,7 +122,21 @@ ros2 run moveit_ros_move_group move_group --ros-args --params-file out/full_pick
 
 原生窗口从 ROS 2 的 `/mujoco/state` 读取仿真状态。鼠标左键拖动旋转视角，右键拖动平移，滚轮缩放。监视窗按 `R` 时，三维窗口同步回放对应状态。
 
-三维窗口同时显示 Seeed 官方 Gemini 2 相机外壳、镜头和 D435/Gemini 2 安装支架。安装变换来自随仓库保存的装配 URDF，装配根 `gripper_end` 对齐本项目的 `end_link`。在原生窗口的相机列表可选择 `gemini2_cad_left` 和 `gemini2_cad_right` 查看 CAD 名义视角，启动查看器时加 `--focus-wrist` 可近距离跟随腕部。抓取仍使用项目手眼标定的 `left` / `right`。相机网格只用于三维展示。
+### 随机多面体桌面
+
+沿用上述 ROS 2 域和 MoveIt2 服务。固定随机种子可复现四个物体的位置、朝向及三棱柱、五棱柱和六棱柱的摆放顺序。默认框选橙色方块，用 FastSAM 分割并启动双目 NanoTrack。末端以分割掩膜内的腕部双目点云估计顶面与夹持中心，用 HGGD 排列夹持方向，再通过双侧指垫接触和抬升验证抓取。
+
+```bash
+.venv/bin/python tools/grasp_servo/mujoco_approach.py --full-pick --moveit --gui \
+  --polyhedra-seed 68265 --min-depth-mm 177 --output out/mujoco_polyhedra/demo
+
+.venv/bin/python tools/grasp_servo/mujoco_viewer.py \
+  out/mujoco_polyhedra/demo/scene.mjb --focus-bench
+```
+
+`--min-depth-mm` 按左目光轴过滤计算深度，MuJoCo 真值深度可在监视窗对比。`workbench.json` 记录目标及各物体起止位置，`terminal_metrics.json` 记录接触、抬升、夹持漂移和最近一次被 MuJoCo 拦截的碰撞。候选姿态受阻时尝试其它夹持方向，找不到可执行姿态时停止抓取。
+
+三维窗口同时显示 Seeed 官方 Gemini 2 相机外壳、镜头和 D435/Gemini 2 安装支架。安装变换来自随仓库保存的装配 URDF，装配根 `gripper_end` 对齐本项目的 `end_link`。在原生窗口的相机列表可选择 `gemini2_cad_left` 和 `gemini2_cad_right` 查看 CAD 名义视角，启动查看器时加 `--focus-wrist` 可近距离跟随腕部。抓取使用项目手眼标定的 `left` / `right`，外壳和支架网格参与场景碰撞检测。
 
 手动模式在终端 2 的命令后加 `--select-target`。在左目图上拖出矩形，按 Enter 确认。FastSAM 用矩形匹配目标掩码，掩码框用于左目跟踪初始化，掩码框内的双目视差用于定位右目初始框。只有选出掩码、双目测量有效时才开始逼近。可用 `--target-box X Y W H` 直接提供 640×360 左目图的像素坐标，复现同一选目标流程。当前末端夹取使用仿真球体的几何约束。
 

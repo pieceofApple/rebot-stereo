@@ -61,7 +61,8 @@ def add_gemini_assembly(spec):
             end.add_geom(name=geom_name, type=mj.mjtGeom.mjGEOM_MESH, meshname=geom_name,
                          pos=pose[:3, 3], xyaxes=np.r_[pose[:3, 0], pose[:3, 1]],
                          rgba=surfaces[name], group=GEMINI_VISUAL_GROUP,
-                         contype=0, conaffinity=0, mass=0)
+                         contype=4 if name in ("camera_link", "camera_mount_link") else 0,
+                         conaffinity=0, mass=0)
     for eye in ("left", "right"):
         pose = end_transform(f"camera_{eye}_ir_optical_frame")
         end.add_camera(name=f"gemini2_cad_{eye}", pos=pose[:3, 3],
