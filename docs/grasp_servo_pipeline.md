@@ -136,7 +136,7 @@ docker run --rm --network host --device=/dev/ttyACM0:/dev/ttyACM0 \
     --start-id 1 --end-id 7 --timeout-ms 300
 
 # 3) 重新启动
-bash tools/grasp_servo/start_session.sh
+MODEL=dm bash tools/grasp_servo/start_session.sh
 ```
 
 > 正常抓取不需要扫描；驱动启动时已经使能并通过 `/rebotarm/joints/jointN/state`
@@ -145,8 +145,8 @@ bash tools/grasp_servo/start_session.sh
 或者用原来的启动脚本（带确认流程）：
 
 ```bash
-bash scripts/start_arm.sh          # 交互确认后启动驱动
-# ASSUME_YES=1 DETACH=1 bash scripts/start_arm.sh   # 无人值守
+MODEL=dm bash scripts/start_arm.sh          # 交互确认后启动驱动
+# ASSUME_YES=1 DETACH=1 MODEL=dm bash scripts/start_arm.sh   # 无人值守
 ```
 
 **使能 / 失能 / 回零 / 安全回位（ROS 服务）**
@@ -552,7 +552,7 @@ bash tools/grasp_servo/ros2.sh action send_goal /rebotarm/gripper/command \
 ### 3.2 `start_session.sh` — 一键启动
 
 ```bash
-bash tools/grasp_servo/start_session.sh
+MODEL=dm bash tools/grasp_servo/start_session.sh
 ```
 
 执行顺序：
@@ -576,10 +576,10 @@ bash tools/grasp_servo/start_session.sh
 
 ```bash
 # 驱动已经在跑，只补齐后面的服务
-SKIP_DRIVER=1 bash tools/grasp_servo/start_session.sh
+SKIP_DRIVER=1 MODEL=dm bash tools/grasp_servo/start_session.sh
 
 # 指定设备
-ARM_DEV=/dev/ttyACM0 CAM_DEV=/dev/video1 bash tools/grasp_servo/start_session.sh
+ARM_DEV=/dev/ttyACM0 CAM_DEV=/dev/video1 MODEL=dm bash tools/grasp_servo/start_session.sh
 ```
 
 各服务日志（容器内）：
@@ -856,7 +856,7 @@ bash tools/grasp_servo/run.sh recover.py
 ### 3.9 `state_writer.py` — FK 状态输出
 
 ```bash
-bash tools/grasp_servo/run.sh state_writer.py
+bash tools/grasp_servo/run.sh state_writer.py --model dm
 ```
 
 - 订阅 `/rebotarm/joint_states`，用 Pinocchio 算 `end_link` FK；
@@ -999,10 +999,10 @@ cd ~/project/rebot-stereo
 
 ```bash
 # 0) 一键启动（容器 + 使能 + MoveIt + 相机 + web）
-bash tools/grasp_servo/start_session.sh
+MODEL=dm bash tools/grasp_servo/start_session.sh
 
 # 如果容器和驱动已经在跑，用这个只补后面的服务
-# SKIP_DRIVER=1 bash tools/grasp_servo/start_session.sh
+# SKIP_DRIVER=1 MODEL=dm bash tools/grasp_servo/start_session.sh
 
 # 1) 状态检查：要看到 6 行 status=1 和 safe: True
 bash tools/grasp_servo/run.sh servo_node.py status

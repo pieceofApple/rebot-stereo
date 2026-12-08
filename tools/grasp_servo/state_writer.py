@@ -1,10 +1,12 @@
-"""Write the arm FK state (joints + end_link pose) to .handeye/state.json.
+"""Write the arm FK state (joints and tool frame pose) to .handeye/state.json.
 
 Used by the hand-eye calibration tooling.  Run inside the driver container:
     python3 /workspace/tools/grasp_servo/state_writer.py
 """
+import argparse
 import json
 import os
+from pathlib import Path
 import time
 
 import numpy as np
@@ -14,18 +16,21 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 
-SDK = "/workspace/ros2_ws/third_party/reBotArm_control_py"
-URDF = SDK + "/urdf/DM/urdf/ReBot_Arm_DM.urdf"
+SDK = Path(__file__).resolve().parents[2] / "ros2_ws/third_party/reBotArm_control_py"
 OUT = "/workspace/.handeye/state.json"
-
-model = pin.buildModelFromUrdf(URDF)
-data = model.createData()
-fid = model.getFrameId("end_link")
+ARM_JOINTS = tuple(f"joint{i}" for i in range(1, 7))
 
 
 class StateWriter(Node):
-    def __init__(self):
+    def __init__(self, arm_model):
         super().__init__("handeye_state_writer")
+        variant = arm_model.upper()
+        urdf = SDK / "urdf" / variant / "urdf" / f"ReBot_Arm_{variant}.urdf"
+        self.model = pin.buildModelFromUrdf(str(urdf))
+        self.data = self.model.createData()
+        self.frame = "gripper_end" if arm_model == "rs" else "end_link"
+        self.frame_id = self.model.getFrameId(self.frame)
+        self.arm_indices = [self.model.joints[self.model.getJointId(name)].idx_q for name in ARM_JOINTS]
         os.makedirs(os.path.dirname(OUT), exist_ok=True)
         self.q = None
         self.stamp = 0.0
@@ -35,24 +40,26 @@ class StateWriter(Node):
         self.create_timer(0.05, self.tick)
 
     def on_js(self, msg):
-        if len(msg.position) < 6:
+        positions = dict(zip(msg.name, msg.position))
+        if not all(name in positions for name in ARM_JOINTS):
             return
-        self.q = np.array(msg.position[:6], dtype=np.float64)
+        self.q = np.array([positions[name] for name in ARM_JOINTS], dtype=np.float64)
         self.stamp = time.time()
 
     def tick(self):
         if self.q is None:
             return
-        qq = np.zeros(model.nq)
-        qq[:6] = self.q
-        pin.forwardKinematics(model, data, qq)
-        pin.updateFramePlacements(model, data)
-        M = data.oMf[fid]
+        qq = pin.neutral(self.model)
+        qq[self.arm_indices] = self.q
+        pin.forwardKinematics(self.model, self.data, qq)
+        pin.updateFramePlacements(self.model, self.data)
+        M = self.data.oMf[self.frame_id]
         T = np.eye(4)
         T[:3, :3] = M.rotation
         T[:3, 3] = M.translation
         payload = {
             "stamp": self.stamp,
+            "frame": self.frame,
             "joints": [round(float(v), 6) for v in self.q],
             "T": [round(float(v), 8) for v in T[:3, :].reshape(-1)],
         }
@@ -63,8 +70,11 @@ class StateWriter(Node):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=("rs", "dm"), default="rs")
+    args = parser.parse_args()
     rclpy.init()
-    n = StateWriter()
+    n = StateWriter(args.model)
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:

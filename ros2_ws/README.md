@@ -221,8 +221,8 @@ motion_backend:=moveit   # MoveIt IK + OMPL 规划 + /rebotarm/follow_joint_traj
 运行 MoveIt 硬件模式：
 
 ```bash
-ros2 launch rebotarm_bringup driver.launch.py
-ros2 launch rebotarm_moveit_config hardware.launch.py use_rviz:=false
+ros2 launch rebotarm_bringup driver.launch.py model:=dm
+ros2 launch rebotarm_moveit_config hardware.launch.py model:=dm use_rviz:=false
 
 ros2 launch rebot_stereo_grasp pick_and_place.launch.py \
   dry_run:=true \
@@ -327,15 +327,21 @@ ros2 topic echo /rebot_stereo_grasp/executor_events
 
 ### 接真机
 
+B601-RS 默认通过 SocketCAN 的 `can0` 使用 ROS 2 驱动。用
+`bash tools/grasp_servo/start_session.sh` 同时启动 RS MoveIt，或用
+`bash scripts/start_arm.sh` 单独启动驱动。
+
+#### B601-DM 串口启动
+
 本机的 B601-DM 通过 ESP32 USB-JTAG CDC（`/dev/ttyACM0`）走 `mcu-serial`
 协议；上游 SDK 默认按 `dm-serial` 打开，会一直超时。用仓库脚本预检并启动：
 
 ```bash
 # 交互式：先只读扫描电机 + 打印当前关节角，确认后才 enable
-bash scripts/start_arm.sh
+MODEL=dm bash scripts/start_arm.sh
 
 # 后台启动（例如给 agent / 远程使用）
-ASSUME_YES=1 DETACH=1 bash scripts/start_arm.sh
+ASSUME_YES=1 DETACH=1 MODEL=dm bash scripts/start_arm.sh
 docker logs -f rebot-arm-driver
 ```
 

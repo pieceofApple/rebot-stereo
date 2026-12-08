@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Bring up the whole grasp session:
+# Start the B601-RS driver and matching MoveIt/TF and FK state writer.
+# MODEL=dm brings up the original full grasp session:
 #   driver container -> motor enable -> MoveIt2 (TF) -> fused-depth pipeline
 #   -> web panel -> state writer
 #
 # Usage:
 #   bash tools/grasp_servo/start_session.sh
-#   ARM_DEV=/dev/ttyACM0 CAM_DEV=/dev/video1 bash tools/grasp_servo/start_session.sh
+#   MODEL=dm ARM_DEV=/dev/ttyACM0 CAM_DEV=/dev/video1 bash tools/grasp_servo/start_session.sh
 #   SKIP_DRIVER=1 bash tools/grasp_servo/start_session.sh   # driver already up
 #
 # Safety: the driver enables and holds the current pose; it does not home.
@@ -16,10 +17,39 @@ ROOT="$PWD"
 
 IMAGE="${IMAGE:-rebotarm-ros2:jazzy-vision}"
 NAME="${NAME:-rebot-arm-driver}"
+MODEL="${MODEL:-rs}"
 ARM_DEV="${ARM_DEV:-}"
 CAM_DEV="${CAM_DEV:-}"
 SKIP_DRIVER="${SKIP_DRIVER:-0}"
 SERVO_MODE="${SERVO_MODE:-hardware}"
+ROS='source /opt/ros/jazzy/setup.bash && source /workspace/ros2_ws/install/setup.bash &&'
+
+case "$MODEL" in
+  rs)
+    if [[ "$SKIP_DRIVER" != 1 ]]; then
+      MODEL=rs CHANNEL="${ARM_DEV:-${CHANNEL:-can0}}" IMAGE="$IMAGE" NAME="$NAME" DETACH=1 \
+        bash scripts/start_arm.sh >/dev/null
+    fi
+    driver_model=
+    for _ in $(seq 1 15); do
+      if driver_model=$(docker exec "$NAME" bash -lc "$ROS timeout 3 ros2 param get /reBotArmController model" 2>/dev/null); then
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$driver_model" != "String value is: rs" ]]; then
+      echo "Expected an RS driver in $NAME, got: $driver_model" >&2
+      exit 1
+    fi
+    docker exec -d "$NAME" bash -lc "$ROS exec ros2 launch rebotarm_moveit_config hardware.launch.py model:=rs use_rviz:=false > /tmp/moveit.log 2>&1"
+    docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py --model rs > /tmp/state_writer.log 2>&1"
+    echo "Started B601-RS MoveIt and FK state writer. Logs: /tmp/moveit.log, /tmp/state_writer.log"
+    exit 0
+    ;;
+  dm) ;;
+  *) echo "MODEL must be rs or dm" >&2; exit 2 ;;
+esac
+
 if [[ "$SERVO_MODE" != hardware && "$SERVO_MODE" != legacy ]]; then
   echo "SERVO_MODE must be hardware or legacy" >&2; exit 2
 fi
@@ -35,8 +65,6 @@ if [ -z "$CAM_DEV" ]; then
   else echo "no /dev/video* found" >&2; exit 1; fi
 fi
 echo "arm=$ARM_DEV  camera=$CAM_DEV"
-
-ROS='source /opt/ros/jazzy/setup.bash; source /workspace/ros2_ws/install/setup.bash 2>/dev/null;'
 
 if [ "$SKIP_DRIVER" != "1" ]; then
   echo "== driver container =="
@@ -76,7 +104,7 @@ if [ "$SERVO_MODE" = hardware ]; then
   docker exec -d "$NAME" bash -lc "$ROS export CALIB_V_OFFSET_640=72.7; \
     exec ros2 launch rebot_stereo_grasp hardware_camera.launch.py > /tmp/pipeline.log 2>&1"
   docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/cam_web.py --hardware > /tmp/cam_web.log 2>&1"
-  docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py > /tmp/state_writer.log 2>&1"
+  docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py --model dm > /tmp/state_writer.log 2>&1"
   echo "Monitor: http://<host-ip>:8080/"
   echo "Read-only preview: bash tools/grasp_servo/run.sh hardware_pick.py"
   exit 0
@@ -98,7 +126,7 @@ sleep 16
 
 echo "== web panel + state writer =="
 docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/cam_web.py > /tmp/cam_web.log 2>&1"
-docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py > /tmp/state_writer.log 2>&1"
+docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py --model dm > /tmp/state_writer.log 2>&1"
 sleep 6
 
 docker exec "$NAME" bash -lc 'grep "pub " /tmp/pipeline.log | tail -2' || true

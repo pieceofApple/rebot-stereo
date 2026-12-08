@@ -18,21 +18,31 @@
 | `state_writer.py` | FK 状态写入 `.handeye/state.json` |
 | `run.sh` | 在容器内执行任意脚本（自动 source ROS） |
 | `ros2.sh` | 在容器内执行 ros2 命令（自动 source ROS） |
-| `start_session.sh` | 一键：容器→使能→MoveIt→fused 管线→web |
+| `start_session.sh` | 默认启动 RS 驱动、MoveIt 和 FK，`MODEL=dm` 启动原视觉抓取链路 |
 | `stop_session.sh` | 安全收尾：停管线→safe_home→disable |
 | `scan_motors.sh` | 停驱动→扫描电机 ID→重启（扫描需独占串口） |
 | `diagnostics/moveit_probe.py` | 只规划不执行，验证 MoveIt/TF |
 | `diagnostics/obj_base.py` | uv+深度 → 物体 base 坐标 |
 
-## 真机视觉闭环
+## B601-RS 真机模型
+
+```bash
+ARM_DEV=can0 bash tools/grasp_servo/start_session.sh
+```
+
+默认通过 SocketCAN 连接，驱动和 MoveIt 均加载上游 B601-RS URDF。MoveIt 同时使用 RS 的 SRDF 和关节限位。FK 输出以 `gripper_end` 为末端帧。驱动启动会使能机械臂。
+
+RS 会话只启动驱动、MoveIt 和 FK。下文的视觉抓取流程使用 DM 的 `end_link`、手眼外参、限位和夹爪参数。RS 视觉抓取需要针对新末端重新标定并适配这些参数。
+
+## B601-DM 真机视觉闭环
 
 真机使用 `hardware_pick.py` 执行，`cam_web.py --hardware` 仅观察。真机相机和执行画面使用 `/rebot_hardware/stereo/*` 和 `/rebot_hardware/servo/*`，与 MuJoCo 的主题分开。真机 ROS 域也应与仿真域分开，避免 MoveIt 收到仿真的关节状态。
 
 在驱动容器对应的工作空间内重新构建 `rebot_stereo_grasp` 后，从仓库根目录运行：
 
 ```bash
-# 真机默认模式，启动驱动、MoveIt2、腕部相机和只读网页
-bash tools/grasp_servo/start_session.sh
+# DM 真机模式，启动驱动、MoveIt2、腕部相机和只读网页
+MODEL=dm bash tools/grasp_servo/start_session.sh
 
 # 可单独启动观察窗口服务，端口应与已有服务错开
 bash tools/grasp_servo/run.sh cam_web.py --hardware --port 8081
@@ -164,7 +174,7 @@ ros2 run moveit_ros_move_group move_group --ros-args --params-file out/full_pick
 
 ```bash
 # 启动（自动找 /dev/ttyACM* 与 /dev/video*）
-bash tools/grasp_servo/start_session.sh
+MODEL=dm bash tools/grasp_servo/start_session.sh
 
 # 收尾（停管线、safe_home、disable）
 bash tools/grasp_servo/stop_session.sh
@@ -235,7 +245,7 @@ bash tools/grasp_servo/run.sh joint_move.py 0 0 0 0 0 0 8
 bash tools/grasp_servo/run.sh recover.py
 
 # FK 状态写入 .handeye/state.json（手眼标定用）
-bash tools/grasp_servo/run.sh state_writer.py
+bash tools/grasp_servo/run.sh state_writer.py --model dm
 
 # ros2 命令（服务 / action / topic）
 bash tools/grasp_servo/ros2.sh service call /rebot_stereo_grasp/detect std_srvs/srv/Trigger '{}'
