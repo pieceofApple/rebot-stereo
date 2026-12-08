@@ -47,6 +47,7 @@ class StereoCamera(Node):
         self.declare_parameter("capture_width", 3840)
         self.declare_parameter("capture_height", 1080)
         self.declare_parameter("stereo_min_depth_mm", 150.0)
+        self.declare_parameter("depth_floor_mm", 0.0)
         self.declare_parameter("use_mono", True)
         self.declare_parameter("model_path", "")
         self.declare_parameter("rgb_topic", "/stereo/left/image_raw")
@@ -186,6 +187,7 @@ class StereoCamera(Node):
         ds[valid] = (
             self._rect["focal_px"] * self._rect["baseline_mm"] / d_stereo[valid]
         ) / 1000.0
+        ds[ds < float(self._p("depth_floor_mm")) / 1000.0] = 0
         dmsg = Image()
         dmsg.header = msg.header
         dmsg.height, dmsg.width = ds.shape[:2]
@@ -251,8 +253,10 @@ class StereoCamera(Node):
             self._rect["focal_px"] * self._rect["baseline_mm"] / disp[valid]
         ) / 1000.0
 
-        self._publish(self._stamp(), rgb, depth_m, self._rect["P1"][:3, :3])
-        self._publish_extra(self._stamp(), right, d_stereo)
+        depth_m[depth_m < float(self._p("depth_floor_mm")) / 1000.0] = 0
+        stamp = self._stamp()
+        self._publish(stamp, rgb, depth_m, self._rect["P1"][:3, :3])
+        self._publish_extra(stamp, right, d_stereo)
         self._frames += 1
         now = time.time()
         if now - self._t_last >= 2.0:

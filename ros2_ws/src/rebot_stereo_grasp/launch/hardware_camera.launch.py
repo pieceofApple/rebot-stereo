@@ -7,6 +7,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import yaml
 
+from rebot_stereo_grasp.hardware_limits import WRIST_MIN_DEPTH_MM
+
 
 def camera_nodes(context):
     path = Path(LaunchConfiguration("handeye").perform(context))
@@ -25,6 +27,8 @@ def camera_nodes(context):
              output="screen", parameters=[{
                  "camera_index": int(LaunchConfiguration("camera_index").perform(context)),
                  "rate": 5.0,
+                 "stereo_min_depth_mm": WRIST_MIN_DEPTH_MM,
+                 "depth_floor_mm": WRIST_MIN_DEPTH_MM,
                  "frame_id": frame,
                  "rgb_topic": prefix + "/left/image_raw",
                  "right_topic": prefix + "/right/image_raw",

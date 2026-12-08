@@ -19,6 +19,7 @@ class StereoApproach:
     camera_rotation = R_EC
     camera_translation = T_EC
     tip_offset = L_TIP
+    min_stereo_depth = None
 
     @staticmethod
     def _quat_from_R(R):
@@ -121,10 +122,14 @@ class StereoApproach:
             consistent = okr and abs(dy) < 0.4 * max(bh, 1) and abs(bw - wr) < 0.5 * max(bw, wr)
             if consistent and dx > 2:
                 z = fx * B / dx
+                if self.min_stereo_depth is not None and z < self.min_stereo_depth:
+                    print(f"it{it} target optical depth {z * 1000:.0f} mm is below the stereo limit")
+                    break
             else:
                 x0, y0 = max(0, int(x)), max(0, int(y))
                 win = self.sd[y0:y0 + int(bh) + 1, x0:x0 + int(bw) + 1]
-                vals = win[(win > 0.05) & (win < 1.5)]
+                lower = self.min_stereo_depth if self.min_stereo_depth is not None else 0.05
+                vals = win[(win >= lower) & (win < 1.5)]
                 if vals.size < 20:
                     print("it%d no depth" % it); continue
                 z = float(np.median(vals))
@@ -228,10 +233,14 @@ class StereoApproach:
             consistent = okr and abs(dy) < 0.4 * max(bh, 1) and abs(bw - wr) < 0.5 * max(bw, wr)
             if consistent and dx > 2:
                 z = fx * B / dx
+                if self.min_stereo_depth is not None and z < self.min_stereo_depth:
+                    print(f"it{it} target optical depth {z * 1000:.0f} mm is below the stereo limit")
+                    break
             else:
                 x0, y0 = max(0, int(x)), max(0, int(y))
                 win = self.sd[y0:y0 + int(bh) + 1, x0:x0 + int(bw) + 1]
-                vals = win[(win > 0.05) & (win < 1.5)]
+                lower = self.min_stereo_depth if self.min_stereo_depth is not None else 0.05
+                vals = win[(win >= lower) & (win < 1.5)]
                 if vals.size < 20:
                     print("it%d no depth" % it); continue
                 z = float(np.median(vals))

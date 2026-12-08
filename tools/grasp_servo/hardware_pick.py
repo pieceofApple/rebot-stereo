@@ -20,6 +20,7 @@ class TargetDepthUnavailable(RuntimeError):
 class TargetFrame:
     rgb: np.ndarray
     fused: np.ndarray
+    stereo: np.ndarray
     mask: np.ndarray
     bbox: tuple
     intrinsics: np.ndarray
@@ -33,21 +34,9 @@ def parser_args():
     target.add_argument("--bbox", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
     target.add_argument("--object-id", type=int, help="FastSAM label from a read-only observation")
     parser.add_argument("--execute", action="store_true", help="Send motion to the real B601-DM")
-    parser.add_argument("--overhead-image", default="/overhead/image_raw")
-    parser.add_argument("--overhead-info", default="/overhead/camera_info")
-    parser.add_argument("--tag-id", type=int, default=0, help="AprilTag 36h11 ID")
-    parser.add_argument("--tag-size", type=float, help="Calibrated outer black-square side in metres")
-    parser.add_argument("--tag-to-end", type=float, nargs=6, metavar=("X", "Y", "Z", "R", "P", "YAW"),
-                        help="Calibrated end_link pose in the tag frame, metres and radians")
     args = parser.parse_args()
     if args.execute and args.bbox is None:
         parser.error("--execute requires --bbox; FastSAM object IDs are frame-local")
-    if args.execute and (args.tag_size is None or args.tag_to_end is None):
-        parser.error("--execute requires --tag-size and --tag-to-end")
-    if args.tag_size is not None and (not np.isfinite(args.tag_size) or args.tag_size <= 0):
-        parser.error("--tag-size must be positive and finite")
-    if args.tag_to_end is not None and not np.isfinite(args.tag_to_end).all():
-        parser.error("--tag-to-end must contain finite values")
     if args.bbox is not None and (min(args.bbox[:2]) < 0 or min(args.bbox[2:]) <= 0):
         parser.error("--bbox requires positive width and height and a nonnegative origin")
     return args
@@ -83,13 +72,14 @@ def run(args):
     from tf2_ros import TransformException
 
     sys.path[:0] = [str(ROOT / "ros2_ws/src/rebot_stereo_grasp"), str(ROOT / "tools/hggd")]
-    from hardware_tool_pose import ToolPoseObserver, image_array
+    from hardware_wrist_feedback import WristFrame, WristTargetReference, image_array
     from rebot_stereo_grasp.executor_node import GraspExecutor
     from rebot_stereo_grasp.geometry import make_pose_stamped, transform_to_matrix
+    from rebot_stereo_grasp.hardware_limits import WRIST_MIN_DEPTH_M, WRIST_MIN_DEPTH_MM
     from servo_node import SAFE_LIMITS, Servo
 
     class HardwareServo(Servo):
-        tf_errors = TransformException
+        min_stereo_depth = WRIST_MIN_DEPTH_M
 
         def __init__(self):
             self.images = {}
@@ -98,7 +88,7 @@ def run(args):
             self.has_fused = False
             self.motor_time = {}
             self.stopped = threading.Event()
-            self.tool_observer = None
+            self.wrist_frame = None
             super().__init__(stereo_prefix="/rebot_hardware/stereo", track_prefix="/rebot_hardware/servo")
             self.fused = None
             self.last_track_box = None
@@ -114,7 +104,10 @@ def run(args):
                 if stamp <= self.last_frame_stamp:
                     return
                 batch = self.pending_frames.setdefault(stamp, {})
-                batch[name] = image_array(msg, encoding), msg.header
+                image = image_array(msg, encoding)
+                if name in ("sd", "fused"):
+                    image[~np.isfinite(image) | (image < self.min_stereo_depth)] = 0
+                batch[name] = image, msg.header
                 ready = [key for key, values in self.pending_frames.items()
                          if {"rgb", "right", "sd"} <= values.keys()
                          and ("fused" in values or key < stamp)]
@@ -127,6 +120,8 @@ def run(args):
                         setattr(self, key, frame)
                         self.images[key] = header
                     self.last_frame_stamp = newest
+                    if self.K is not None:
+                        self.wrist_frame = WristFrame(self.rgb, self.sd, self.K.copy(), self.images["rgb"])
                     self.pending_frames = {key: value for key, value in self.pending_frames.items() if key > newest}
                 elif len(self.pending_frames) > 12:
                     self.pending_frames.pop(min(self.pending_frames))
@@ -225,7 +220,7 @@ def run(args):
             self.wait_frames(after=self.get_clock().now())
             return True
 
-        def observation(self, roi=None, object_id=None, independent=False):
+        def observation(self, roi=None, object_id=None):
             self.wait_frames()
             rgb, fused, stereo = self.rgb.copy(), self.fused.copy(), self.sd.copy()
             if not self.has_fused:
@@ -251,10 +246,10 @@ def run(args):
             self.publish_image(preview, header, self.seg_pub)
             bbox = cv2.boundingRect(mask.astype(np.uint8))
             x, y, w, h = bbox
-            good = mask & (stereo > 0.05) & (stereo < 1.5)
+            good = mask & (stereo >= self.min_stereo_depth) & (stereo < 1.5)
             samples = stereo[good]
             if samples.size < 20 or samples.size / mask.sum() < 0.25:
-                raise TargetDepthUnavailable("selected FastSAM mask has insufficient trusted stereo depth")
+                raise TargetDepthUnavailable("selected FastSAM mask has insufficient stereo depth within the 177 mm optical range")
             z = float(np.median(samples))
             right_x = int(round(x - self.K[0, 0] * self.baseline / z))
             right_box = (max(0, right_x), y, min(w + min(0, right_x), rgb.shape[1] - max(0, right_x)), h)
@@ -264,13 +259,8 @@ def run(args):
             while True:
                 try:
                     wrist_tf = self.buf.lookup_transform("end_link", header.frame_id, stamp)
-                    if independent:
-                        end = self.tool_observer.pose_near(stamp)
-                        if end is None:
-                            raise TransformException("no independent tool sample near the wrist frame")
-                    else:
-                        end_tf = self.buf.lookup_transform("base_link", "end_link", stamp)
-                        end = transform_to_matrix(end_tf.transform)
+                    end_tf = self.buf.lookup_transform("base_link", "end_link", stamp)
+                    end = transform_to_matrix(end_tf.transform)
                     break
                 except TransformException:
                     if time.monotonic() >= deadline:
@@ -278,8 +268,30 @@ def run(args):
                     self.spin(0.04)
             extrinsic = transform_to_matrix(wrist_tf.transform)
             self.camera_rotation, self.camera_translation = extrinsic[:3, :3], extrinsic[:3, 3]
-            frame = TargetFrame(rgb, fused, mask, bbox, self.K.copy(), end @ extrinsic, header)
+            frame = TargetFrame(rgb, fused, stereo, mask, bbox, self.K.copy(), end @ extrinsic, header)
             return frame, right_box
+
+        def measure_relative_end(self, reference):
+            # This is called by the terminal worker; only the main thread spins
+            # subscriptions. Wait for a fresh synchronized batch after settling.
+            time.sleep(0.25)
+            after = self.get_clock().now().nanoseconds
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not self.stopped.is_set():
+                frame = self.wrist_frame
+                if frame is not None:
+                    stamp = Time.from_msg(frame.header.stamp)
+                    if stamp.nanoseconds > after:
+                        try:
+                            end = self.buf.lookup_transform("base_link", "end_link", stamp)
+                            camera = self.buf.lookup_transform("end_link", frame.header.frame_id, stamp)
+                        except TransformException:
+                            time.sleep(0.02)
+                            continue
+                        return reference.observed_end(frame, transform_to_matrix(end.transform),
+                                                      transform_to_matrix(camera.transform))
+                time.sleep(0.02)
+            raise RuntimeError("no fresh synchronized wrist depth and tool TF after settling")
 
         def grasp_candidate(self, frame):
             import torch
@@ -291,7 +303,7 @@ def run(args):
             model = HGGD(str(ROOT / "tools/hggd/vendor/hggd_checkpoint.pth"))
             detected = model.run(frame.rgb, frame.fused * 1000, frame.intrinsics,
                                  mask=frame.mask, roi=(x-35, y-35, x+w+35, y+h+35),
-                                 z_min_mm=100, z_max_mm=650, topk=10)
+                                 z_min_mm=WRIST_MIN_DEPTH_MM, z_max_mm=650, topk=10)
             grasps = detected["grasps6d"]
             self.publish_image(draw_axes(frame.rgb, grasps, frame.intrinsics), frame.header, self.hggd_pub)
             if not grasps:
@@ -321,12 +333,6 @@ def run(args):
                 servo.phase("PREVIEW: no hardware motion")
             servo.spin(0.4)
             return
-        observer = ToolPoseObserver(servo, args.overhead_image, args.overhead_info,
-                                    args.tag_id, args.tag_size, args.tag_to_end)
-        servo.tool_observer = observer
-        servo.spin(0.7)
-        if not observer.received_image or observer.info is None:
-            raise RuntimeError("fixed tool camera image and calibration are unavailable")
         servo.wait_motors()
         servo.guard()
         servo.phase("APPROACH: dual NanoTrack to 100 mm")
@@ -334,7 +340,7 @@ def run(args):
             raise RuntimeError("100 mm approach did not converge")
         cached = None
         try:
-            cached, right = servo.observation(servo.last_track_box, independent=True)
+            cached, right = servo.observation(servo.last_track_box)
         except (RuntimeError, TransformException) as exc:
             servo.phase(f"APPROACH OBSERVATION: {exc}")
         if cached is None:
@@ -344,12 +350,16 @@ def run(args):
             raise RuntimeError("50 mm alignment did not converge")
         servo.phase("HGGD: detect on the tracked target")
         try:
-            near, _ = servo.observation(servo.last_track_box, independent=True)
+            near, _ = servo.observation(servo.last_track_box)
         except TargetDepthUnavailable as exc:
             servo.phase(f"NEAR OBSERVATION: {exc}; using the earlier observation")
             near = cached
         pose, width = servo.grasp_candidate(near)
 
+        reference = WristTargetReference(
+            WristFrame(near.rgb, near.stereo, near.intrinsics, near.header),
+            near.mask, near.camera_in_base,
+        )
         options = dict(dry_run=False, auto_detect=False, auto_enable=False,
                        motion_backend="moveit", moveit_ik_link="end_link",
                        moveit_velocity_scaling=0.12, moveit_acceleration_scaling=0.10,
@@ -357,7 +367,7 @@ def run(args):
         executor_node = GraspExecutor(
             embedded=True,
             parameter_overrides=[Parameter(key, value=value) for key, value in options.items()],
-            measure_end=observer.measure_after_settle,
+            measure_end=lambda: servo.measure_relative_end(reference),
             motion_guard=servo.guard,
             trajectory_guard=servo.guard_trajectory,
             on_motion=servo.show_direction,

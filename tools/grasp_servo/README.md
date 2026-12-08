@@ -44,19 +44,15 @@ bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H
 
 默认网页地址为 `http://<host-ip>:8080/`。点击「框选左目目标」并拖框，页面会给出左目原图坐标的 `--bbox` 参数。左、右目分别显示 NanoTrack 框，蓝色箭头是当前脚本**实际下发**的运动方向，另有 FastSAM、双目深度、融合深度和 HGGD 面板。框选只生成参数，网页没有执行入口。
 
-### 外部相机和实际抓取
+### 使用腕部双目执行抓取
 
-固定相机需提供 `/overhead/image_raw` 和对应的 `/overhead/camera_info`，以及从其光学坐标系到 `base_link` 的标定 TF。可用 `--overhead-image` 和 `--overhead-info` 替换话题。真机用一台标定相机和已知尺寸的 AprilTag 36h11，通过 PnP 得到独立末端位姿。标签固定在夹爪上，`--tag-size` 为黑色外边长（米），`--tag-to-end` 为从标签坐标系到 `end_link` 的实测 XYZ（米）和固定轴 RPY（弧度）。标签模型坐标以标签中心为原点，从正面看 +X 向右、+Y 向上，+Z 朝向相机。固定相机要能在预抓取、进给和闭爪前看到标签。
-
-把下例中的参数替换为本机实测值；只有加 `--execute` 才会执行动作。
+真机闭环使用夹爪上同一台双目相机。确保腕部双目内参与 `end_link` 到相机光学坐标系的手眼外参已标定。只在加 `--execute` 时执行动作。
 
 ```bash
-bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H --execute \
-  --tag-id ID --tag-size SIZE_M \
-  --tag-to-end TX TY TZ ROLL PITCH YAW
+bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H --execute
 ```
 
-脚本用同步双目帧匹配 FastSAM 目标，左右 NanoTrack 依次逼近 100 mm、对中到 50 mm。冻结的目标图像使用同期外部标签位姿做基座系转换。若近距深度不足但可重新识别同一目标，使用 100 mm 阶段的可靠观测。选定的 HGGD 候选直接交给真机执行器。MoveIt2 到预抓取位和进给末端后分别复测工具，视觉残差在 4 mm 内才继续。修正受单步 12 mm、累计 40 mm、工作空间及关节限位约束。抓取结束通过夹爪反馈确认夹持。
+脚本匹配 FastSAM 的目标实例，左右 NanoTrack 依次逼近 100 mm、对中到 50 mm。HGGD 在冻结的目标掩码内生成抓取候选。腕部闭环同时记录同一掩码内带可靠双目深度的特征点，并在预抓取位和闭爪前重新匹配这些点。用手眼外参把目标相对位移换算为末端平移修正；姿态参考仍来自机械臂 TF。视觉残差在 4 mm 内才继续，单步修正限 12 mm、累计限 40 mm。目标缺少纹理、特征被夹指遮住或超出双目近距量程，无法获得可靠复测时，脚本停止。抓取结束通过夹爪反馈确认夹持。 真机双目光学深度下限为 **177 mm**，从左目光心沿光轴计算。它与夹爪参考点到目标的 100 mm、50 mm 停距采用不同的参考点。相机发布、NanoTrack 视差估深和末端复测都排除超近观测；闭爪前没有量程内的新测量时停止动作。
 
 `SERVO_MODE=legacy` 可启动旧的检测服务和执行器，原有 `servo_node.py` 分步命令仍可使用。MuJoCo 使用下文独立命令和 ROS 域。
 
