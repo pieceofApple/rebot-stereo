@@ -10,6 +10,7 @@
 
 http://<host>:8080/
 """
+import argparse
 import json
 import threading
 import time
@@ -22,7 +23,7 @@ from rclpy.duration import Duration as RosDuration
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseArray, PoseStamped
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -119,8 +120,71 @@ def draw_base_grid(img, R, tv, K, baseline=0.0, step=0.05):
 
 
 class Server:
-    def __init__(self, port=8080):
+    def __init__(self, port=8080, hardware=False):
         self.port = port
+        self.hardware = hardware
+        self.status = "等待真机执行脚本"
+        self.frame_size = None
+        self.page = PAGE
+        if hardware:
+            self.page = (PAGE.replace("grasp pipeline &mdash; RGB / FastSAM / depth / HGGD",
+                                      "B601-DM hardware &mdash; approach direction / FastSAM / depth / HGGD")
+                         .replace("""<button onclick="fetch('/detect')">run HGGD detect</button>""",
+                                  '<span id="status"></span><button id="select">框选左目目标</button> '
+                                  '<code id="bbox"></code>')
+                         .replace("left + TCP", "left + NanoTrack + approach")
+                         .replace('<img src="/s/rgb">', '<img id="left-camera" src="/s/rgb">' )
+                         .replace('class="cap">right<', 'class="cap">right + NanoTrack + approach<')
+                         .replace("</script>", """setInterval(async function() {
+  try { document.getElementById('status').textContent = (await (await fetch('/status')).text()); } catch(e) {}
+}, 500);
+const camera = document.getElementById('left-camera');
+const overlay = document.createElement('div');
+overlay.style.cssText = 'position:absolute;border:2px solid #ffd54a;pointer-events:none;display:none';
+camera.parentElement.append(overlay);
+let selecting = false, origin = null;
+document.getElementById('select').onclick = () => {
+  selecting = true;
+  camera.style.cursor = 'crosshair';
+  document.getElementById('bbox').textContent = '在左目画面拖动鼠标';
+};
+function position(e) {
+  const r = camera.getBoundingClientRect();
+  return [Math.min(1, Math.max(0, (e.clientX-r.left)/r.width)),
+          Math.min(1, Math.max(0, (e.clientY-r.top)/r.height))];
+}
+camera.onpointerdown = e => {
+  if (!selecting) return;
+  e.preventDefault();
+  origin = position(e);
+  camera.setPointerCapture(e.pointerId);
+};
+camera.onpointermove = e => {
+  if (!origin) return;
+  const p = position(e);
+  overlay.style.display = 'block';
+  overlay.style.left = 100 * Math.min(p[0], origin[0]) + '%';
+  overlay.style.top = 100 * Math.min(p[1], origin[1]) + '%';
+  overlay.style.width = 100 * Math.abs(p[0]-origin[0]) + '%';
+  overlay.style.height = 100 * Math.abs(p[1]-origin[1]) + '%';
+};
+camera.onpointerup = async e => {
+  if (!origin) return;
+  const a = origin, b = position(e);
+  origin = null;
+  selecting = false;
+  camera.style.cursor = '';
+  try {
+    const [w,h] = await (await fetch('/image-size')).json();
+    const x = Math.min(w-1, Math.floor(w*Math.min(a[0],b[0])));
+    const y = Math.min(h-1, Math.floor(h*Math.min(a[1],b[1])));
+    const bw = Math.min(w, Math.ceil(w*Math.max(a[0],b[0]))) - x;
+    const bh = Math.min(h, Math.ceil(h*Math.max(a[1],b[1]))) - y;
+    document.getElementById('bbox').textContent = bw > 1 && bh > 1 ?
+      `--bbox ${x} ${y} ${bw} ${bh}` : '请拖出有效目标框';
+  } catch(e) { document.getElementById('bbox').textContent = '等待左目画面'; }
+};
+</script>"""))
         self.lock = threading.Lock()
         self.jpeg = {k: None for k in PANELS}
         self.seq = {k: 0 for k in PANELS}
@@ -142,7 +206,27 @@ class Server:
                 pass
 
             def do_GET(self):
+                if self.path == "/image-size" and outer.hardware:
+                    if outer.frame_size is None:
+                        self.send_error(503)
+                        return
+                    body = json.dumps(outer.frame_size).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/status":
+                    body = outer.status.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == "/detect":
+                    if outer.hardware:
+                        self.send_error(404)
+                        return
                     outer.detect.set()
                     body = b"triggered"
                     self.send_response(200)
@@ -152,7 +236,7 @@ class Server:
                     self.wfile.write(body)
                     return
                 if self.path == "/" or self.path.startswith("/?"):
-                    body = PAGE.encode()
+                    body = outer.page.encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -192,6 +276,7 @@ class Server:
 
         srv = ThreadingHTTPServer(("0.0.0.0", self.port), H)
         srv.daemon_threads = True
+        self.httpd = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         print("web on %d" % self.port, flush=True)
 
@@ -215,12 +300,38 @@ def draw_motion_line(img, p0, p1, R, tv, K, baseline=0.0):
 
     a = proj(p0)
     b = proj(p1)
+    visible = False
     if a is not None and b is not None:
-        cv2.arrowedLine(img, a, b, (255, 0, 0), 3, cv2.LINE_AA, tipLength=0.05)
+        height, width = img.shape[:2]
+        visible, start, finish = cv2.clipLine((0, 0, width, height), a, b)
+        if visible and start != finish:
+            cv2.arrowedLine(img, start, finish, (255, 0, 0), 3, cv2.LINE_AA, tipLength=0.15)
     if a is not None:
         cv2.circle(img, a, 6, (255, 0, 0), 2)
         cv2.putText(img, "MOVE", (a[0] + 8, a[1] + 18), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (255, 0, 0), 1, cv2.LINE_AA)
+
+    return visible and start != finish
+
+
+def draw_hardware_direction(img, start, target, rotation, camera, intrinsics, baseline=0.):
+    if start is None or target is None or rotation is None:
+        return
+    if draw_motion_line(img, start, target, rotation, camera, intrinsics, baseline):
+        return
+    # The tool origin may sit outside the wrist image. In that case show the
+    # same command vector in the camera axes instead of an invented projection.
+    vector = rotation.T @ (target - start)
+    height, width = img.shape[:2]
+    origin = np.array([width - 99, height - 73])
+    lateral = vector[:2]
+    if np.linalg.norm(lateral) > 0.001:
+        direction = np.rint(39 * lateral / np.linalg.norm(lateral)).astype(int)
+        cv2.arrowedLine(img, tuple(origin), tuple(origin + direction), (255, 170, 15),
+                        2, cv2.LINE_AA, tipLength=0.25)
+    cv2.putText(img, f"camera XY / Z {vector[2] * 1000:+.0f} mm",
+                (max(8, width - 235), height - 20), cv2.FONT_HERSHEY_SIMPLEX,
+                0.55, (255, 170, 15), 2, cv2.LINE_AA)
 
 
 def draw_tool_axis(img, Re, te, R, tv, K, baseline=0.0, length=0.20):
@@ -282,8 +393,15 @@ def pick_red_cap(img):
 
 
 class View(Node):
-    def __init__(self):
-        super().__init__("grasp_web_view")
+    def __init__(self, hardware=False):
+        super().__init__("hardware_grasp_monitor" if hardware else "grasp_web_view")
+        self.hardware = hardware
+        self.hardware_seg = self.hardware_hggd = None
+        self.direction = None
+        self.direction_stamp = 0.0
+        self.camera_frame = "rebot_hardware_camera_optical" if hardware else "camera_optical"
+        stereo = "/rebot_hardware/stereo" if hardware else "/stereo"
+        servo = "/rebot_hardware/servo" if hardware else "/servo"
         self.rgb = None
         self.right = None
         self.depth = None
@@ -305,15 +423,15 @@ class View(Node):
         self.buf = Buffer()
         TransformListener(self.buf, self)
 
-        self.create_subscription(Image, "/stereo/left/image_raw", self._a,
+        self.create_subscription(Image, stereo + "/left/image_raw", self._a,
                                  qos_profile_sensor_data)
-        self.create_subscription(Image, "/stereo/depth", self._d,
+        self.create_subscription(Image, stereo + "/depth", self._d,
                                  qos_profile_sensor_data)
-        self.create_subscription(Image, "/stereo/depth_stereo", self._sd,
+        self.create_subscription(Image, stereo + "/depth_stereo", self._sd,
                                  qos_profile_sensor_data)
-        self.create_subscription(Image, "/stereo/right/image_raw", self._r,
+        self.create_subscription(Image, stereo + "/right/image_raw", self._r,
                                  qos_profile_sensor_data)
-        self.create_subscription(CameraInfo, "/stereo/left/camera_info", self._i,
+        self.create_subscription(CameraInfo, stereo + "/left/camera_info", self._i,
                                  qos_profile_sensor_data)
         self.create_subscription(String, "/rebot_stereo_grasp/debug", self._dbg, 10)
         self.create_subscription(PoseStamped, "/rebot_stereo_grasp/grasp_pose",
@@ -322,18 +440,45 @@ class View(Node):
         self.track_r = None
         self.track_ts = 0.0
         self.track_r_ts = 0.0
-        self.create_subscription(String, "/servo/track", self._tr, 10)
-        self.create_subscription(String, "/servo/track_r", self._trr, 10)
+        self.create_subscription(String, servo + "/track", self._tr, 10)
+        self.create_subscription(String, servo + "/track_r", self._trr, 10)
 
         self.detect_cli = self.create_client(Trigger, "/rebot_stereo_grasp/detect")
         self.detect_fut = None
         self.detect_t = 0.0
 
-        threading.Thread(target=self._seg_loop, daemon=True).start()
+        if hardware:
+            self.create_subscription(Image, "/rebot_hardware/servo/fastsam", self._hardware_seg,
+                                     qos_profile_sensor_data)
+            self.create_subscription(Image, "/rebot_hardware/servo/hggd", self._hardware_hggd,
+                                     qos_profile_sensor_data)
+            self.create_subscription(PoseArray, "/rebot_hardware/servo/direction", self._direction, 10)
+            self.create_subscription(String, "/rebot_hardware/servo/status", self._status, 10)
+            self.create_subscription(String, "/rebot_stereo_grasp/executor_status", self._status, 10)
+        else:
+            threading.Thread(target=self._seg_loop, daemon=True).start()
         self.create_timer(0.2, self._tick)
+
+    def _hardware_seg(self, msg):
+        self.hardware_seg = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, 3)
+
+    def _hardware_hggd(self, msg):
+        self.hardware_hggd = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, 3)
+
+    def _status(self, msg):
+        SERVER.status = msg.data
+        if msg.data.startswith(("STOP:", "DONE:", "[EXEC][FAIL]", "[EXEC][DONE]")):
+            self.direction = None
+
+    def _direction(self, msg):
+        if msg.header.frame_id == "base_link" and len(msg.poses) == 2:
+            self.direction = tuple(np.array([p.position.x, p.position.y, p.position.z]) for p in msg.poses)
+            self.direction_stamp = time.monotonic()
 
     # ---------------- subscriptions ----------------
     def _a(self, m):
+        if self.hardware:
+            SERVER.frame_size = (m.width, m.height)
         with self.lock:
             self.rgb = np.frombuffer(m.data, np.uint8).reshape(
                 m.height, m.width, -1)[:, :, :3].copy()
@@ -467,13 +612,14 @@ class View(Node):
             return None
 
     def _tick_inner(self):
-        self._poll_detect()
+        if not self.hardware:
+            self._poll_detect()
         with self.lock:
             if self.rgb is None:
                 return
             rgb = self.rgb.copy()
         h, w = rgb.shape[:2]
-        R, tv = self._tf("base_link", "camera_optical")
+        R, tv = self._tf("base_link", self.camera_frame)
         Re, te = self._tf("base_link", "end_link")
         K = None
         if self.info is not None:
@@ -523,7 +669,10 @@ class View(Node):
         img = rgb.copy()
         draw_base_grid(img, R, tv, K)
         draw_tool_axis(img, Re, te, R, tv, K)
-        draw_motion_line(img, te, getattr(self, 'target_base', None), R, tv, K)
+        active = self.direction if time.monotonic() - self.direction_stamp < 10. else None
+        p0, p1 = (active or (None, None)) if self.hardware else (te, self.target_base)
+        draw = draw_hardware_direction if self.hardware else draw_motion_line
+        draw(img, p0, p1, R, tv, K)
         if self.track is not None:
             tx, ty, tw, th = [int(v) for v in self.track]
             cv2.rectangle(img, (tx, ty), (tx+tw, ty+th), (0, 255, 255), 2)
@@ -574,6 +723,8 @@ class View(Node):
                     cv2.LINE_AA)
         if cap is not None:
             cv2.circle(seg_img, (int(cap[0]), int(cap[1])), 9, (0, 255, 0), 2)
+        if self.hardware:
+            seg_img = self.hardware_seg if self.hardware_seg is not None else np.zeros_like(rgb)
         SERVER.set("seg", cv2.resize(seg_img, (W, H)))
 
         # ---- depth panel ----
@@ -605,7 +756,7 @@ class View(Node):
             rimg = self.right.copy()
             draw_base_grid(rimg, R, tv, K, baseline=0.05996)
             draw_tool_axis(rimg, Re, te, R, tv, K, baseline=0.05996)
-            draw_motion_line(rimg, te, getattr(self, 'target_base', None), R, tv, K, baseline=0.05996)
+            draw(rimg, p0, p1, R, tv, K, baseline=0.05996)
             if self.track_r is not None:
                 tx, ty, tw, th = [int(v) for v in self.track_r]
                 cv2.rectangle(rimg, (tx, ty), (tx+tw, ty+th), (0, 255, 255), 2)
@@ -633,6 +784,11 @@ class View(Node):
         else:
             simg = np.zeros((h, w, 3), np.uint8)
         SERVER.set("sdepth", cv2.resize(simg, (W, H)))
+
+        if self.hardware:
+            hggd = self.hardware_hggd if self.hardware_hggd is not None else np.zeros_like(rgb)
+            SERVER.set("hggd", cv2.resize(hggd, (W, H)))
+            return
 
         # ---- HGGD panel: latest detection image if available ----
         canvas = np.zeros((H, W, 3), np.uint8)
@@ -688,17 +844,26 @@ class View(Node):
 
 def main():
     global SERVER
-    rclpy.init()
-    SERVER = Server(8080)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hardware", action="store_true", help="Read-only real-arm monitor")
+    parser.add_argument("--port", type=int, default=8080)
+    args, ros_args = parser.parse_known_args()
+    cv2.setNumThreads(2)
+    rclpy.init(args=ros_args)
+    SERVER = Server(args.port, hardware=args.hardware)
     SERVER.start()
-    n = View()
+    n = View(hardware=args.hardware)
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    SERVER.running = False
-    n.destroy_node()
-    rclpy.shutdown()
+    finally:
+        SERVER.running = False
+        SERVER.httpd.shutdown()
+        SERVER.httpd.server_close()
+        n.destroy_node()
+        rclpy.try_shutdown()
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -12,7 +12,7 @@ setup(
         (
             "share/" + package_name + "/launch",
             ["launch/grasp_bridge.launch.py", "launch/grasp_executor.launch.py",
-             "launch/pick_and_place.launch.py"],
+             "launch/pick_and_place.launch.py", "launch/hardware_camera.launch.py"],
         ),
     ],
     install_requires=["setuptools"],

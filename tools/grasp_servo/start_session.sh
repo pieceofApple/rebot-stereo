@@ -19,6 +19,10 @@ NAME="${NAME:-rebot-arm-driver}"
 ARM_DEV="${ARM_DEV:-}"
 CAM_DEV="${CAM_DEV:-}"
 SKIP_DRIVER="${SKIP_DRIVER:-0}"
+SERVO_MODE="${SERVO_MODE:-hardware}"
+if [[ "$SERVO_MODE" != hardware && "$SERVO_MODE" != legacy ]]; then
+  echo "SERVO_MODE must be hardware or legacy" >&2; exit 2
+fi
 
 if [ -z "$ARM_DEV" ]; then
   if [ -e /dev/ttyACM1 ]; then ARM_DEV=/dev/ttyACM1
@@ -40,6 +44,7 @@ if [ "$SKIP_DRIVER" != "1" ]; then
   docker run -d --rm --name "$NAME" --network host \
     -v "$ROOT:/workspace" -w /workspace/ros2_ws \
     -e PYTHONPATH=/workspace/ros2_ws/arm_bootstrap \
+    -e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" \
     -e REBOT_ARM_MCU_SERIAL=1 \
     -e REBOT_ARM_CHANNEL=/dev/ttyACM0 \
     -e REBOT_STEREO_ROOT=/workspace \
@@ -65,6 +70,17 @@ docker exec "$NAME" bash -lc "$ROS timeout 8 ros2 service call /rebotarm/enable 
 echo "== MoveIt2 (TF + planning) =="
 docker exec -d "$NAME" bash -lc "$ROS exec ros2 launch rebotarm_moveit_config hardware.launch.py model:=dm use_rviz:=false > /tmp/moveit.log 2>&1"
 sleep 12
+
+if [ "$SERVO_MODE" = hardware ]; then
+  echo "== hardware wrist camera and read-only monitor =="
+  docker exec -d "$NAME" bash -lc "$ROS export CALIB_V_OFFSET_640=72.7; \
+    exec ros2 launch rebot_stereo_grasp hardware_camera.launch.py > /tmp/pipeline.log 2>&1"
+  docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/cam_web.py --hardware > /tmp/cam_web.log 2>&1"
+  docker exec -d "$NAME" bash -lc "$ROS exec python3 /workspace/tools/grasp_servo/state_writer.py > /tmp/state_writer.log 2>&1"
+  echo "Monitor: http://<host-ip>:8080/"
+  echo "Read-only preview: bash tools/grasp_servo/run.sh hardware_pick.py"
+  exit 0
+fi
 
 echo "== fused-depth grasp pipeline =="
 docker exec -d "$NAME" bash -lc "$ROS export CALIB_V_OFFSET_640=72.7; \

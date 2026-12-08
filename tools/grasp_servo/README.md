@@ -1,6 +1,6 @@
 # grasp_servo
 
-机械臂视觉抓取链路的现场脚本（在 `rebot-arm-driver` 容器内运行）。
+机械臂视觉抓取链路的现场脚本（在 `rebot-arm-driver` 容器内运行）。真机流程和 MuJoCo 各有独立入口。
 完整说明见 [`docs/grasp_servo_pipeline.md`](../../docs/grasp_servo_pipeline.md)。
 
 ## 脚本
@@ -8,7 +8,10 @@
 | 文件 | 用途 |
 |---|---|
 | `servo_node.py` | FastSAM / 双 TRACK / MoveIt2 逼近 / 对中 / 抓取主脚本 |
-| `cam_web.py` | 8080 六面板 web（rgb、right、seg、depth、sdepth、hggd） |
+| `visual_approach.py` | 真机与仿真共用的双目 NanoTrack 逼近和对中循环 |
+| `mujoco_approach.py` | ROS 2 + MuJoCo 腕部双目仿真与真值记录 |
+| `hardware_pick.py` | 真机目标选定、NanoTrack 逼近、HGGD、末端闭环与执行 |
+| `cam_web.py --hardware` | 真机六面板只读网页，包含双目跟踪和实际逼近方向 |
 | `joint_move.py` | 关节空间轨迹（FollowJointTrajectory） |
 | `moveit_joint.py` | MoveIt2 关节目标（限位校验 + 执行） |
 | `recover.py` | 折叠/失能姿态分步回观察位 |
@@ -21,6 +24,130 @@
 | `diagnostics/moveit_probe.py` | 只规划不执行，验证 MoveIt/TF |
 | `diagnostics/obj_base.py` | uv+深度 → 物体 base 坐标 |
 
+## 真机视觉闭环
+
+真机使用 `hardware_pick.py` 执行，`cam_web.py --hardware` 仅观察。真机相机和执行画面使用 `/rebot_hardware/stereo/*` 和 `/rebot_hardware/servo/*`，与 MuJoCo 的主题分开。真机 ROS 域也应与仿真域分开，避免 MoveIt 收到仿真的关节状态。
+
+在驱动容器对应的工作空间内重新构建 `rebot_stereo_grasp` 后，从仓库根目录运行：
+
+```bash
+# 真机默认模式，启动驱动、MoveIt2、腕部相机和只读网页
+bash tools/grasp_servo/start_session.sh
+
+# 可单独启动观察窗口服务，端口应与已有服务错开
+bash tools/grasp_servo/run.sh cam_web.py --hardware --port 8081
+
+# 只观察和分割，或者按像素框预览所选物体的 HGGD 结果
+bash tools/grasp_servo/run.sh hardware_pick.py
+bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H
+```
+
+默认网页地址为 `http://<host-ip>:8080/`。点击「框选左目目标」并拖框，页面会给出左目原图坐标的 `--bbox` 参数。左、右目分别显示 NanoTrack 框，蓝色箭头是当前脚本**实际下发**的运动方向，另有 FastSAM、双目深度、融合深度和 HGGD 面板。框选只生成参数，网页没有执行入口。
+
+### 外部相机和实际抓取
+
+固定相机需提供 `/overhead/image_raw` 和对应的 `/overhead/camera_info`，以及从其光学坐标系到 `base_link` 的标定 TF。可用 `--overhead-image` 和 `--overhead-info` 替换话题。真机用一台标定相机和已知尺寸的 AprilTag 36h11，通过 PnP 得到独立末端位姿。标签固定在夹爪上，`--tag-size` 为黑色外边长（米），`--tag-to-end` 为从标签坐标系到 `end_link` 的实测 XYZ（米）和固定轴 RPY（弧度）。标签模型坐标以标签中心为原点，从正面看 +X 向右、+Y 向上，+Z 朝向相机。固定相机要能在预抓取、进给和闭爪前看到标签。
+
+把下例中的参数替换为本机实测值；只有加 `--execute` 才会执行动作。
+
+```bash
+bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H --execute \
+  --tag-id ID --tag-size SIZE_M \
+  --tag-to-end TX TY TZ ROLL PITCH YAW
+```
+
+脚本用同步双目帧匹配 FastSAM 目标，左右 NanoTrack 依次逼近 100 mm、对中到 50 mm。冻结的目标图像使用同期外部标签位姿做基座系转换。若近距深度不足但可重新识别同一目标，使用 100 mm 阶段的可靠观测。选定的 HGGD 候选直接交给真机执行器。MoveIt2 到预抓取位和进给末端后分别复测工具，视觉残差在 4 mm 内才继续。修正受单步 12 mm、累计 40 mm、工作空间及关节限位约束。抓取结束通过夹爪反馈确认夹持。
+
+`SERVO_MODE=legacy` 可启动旧的检测服务和执行器，原有 `servo_node.py` 分步命令仍可使用。MuJoCo 使用下文独立命令和 ROS 域。
+
+## ROS 2 + MuJoCo 仿真
+
+仿真从本仓库锁定的 SDK 子模块直接加载 [B601-DM URDF](../../ros2_ws/third_party/reBotArm_control_py/urdf/DM/urdf/ReBot_Arm_DM.urdf) 和配套网格，按照真机脚本的 `end_link`、35.6 mm 指尖偏移、腕部手眼外参和 59.96 mm 双目基线布置相机。MuJoCo 渲染的左右图、SGBM 深度、内参和末端 TF 通过 ROS 2 传给同一套逼近及对中循环。每次关节更新使用 MuJoCo 的雅可比做运动学 IK。工作台有木纹、地面有地砖纹理，目标球有双色表面。暖色主光投射阴影，冷色补光保留背光细节。本实验覆盖视觉闭环，MoveIt2 规划、碰撞和接触动力学验证仍需完整执行栈。
+
+在仓库根目录安装环境。主机已有 ROS 2 Lyrical，虚拟环境沿用同版本系统 Python 和 OpenCV。NanoTrack 权重来自 OpenCV 文档指向的 [SiamTrackers NanoTrackV2](https://github.com/HonglinChu/SiamTrackers/tree/master/NanoTrack/models/nanotrackv2)。
+
+```bash
+git submodule update --init ros2_ws/third_party/reBotArm_control_py
+source /opt/ros/lyrical/setup.bash
+python3 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install 'mujoco==3.17.0'
+mkdir -p yolo/nanotrack
+nano_source=https://raw.githubusercontent.com/HonglinChu/SiamTrackers/master/NanoTrack/models/nanotrackv2
+curl -fL "$nano_source/nanotrack_backbone_sim.onnx" -o yolo/nanotrack/bb.onnx
+curl -fL "$nano_source/nanotrack_head_sim.onnx" -o yolo/nanotrack/head.onnx
+```
+
+仿真默认使用项目内的 URDF 路径，也可用 `--urdf` 指定路径。两种模式都从渲染图中获取左目初始框。`image` 在每段开始时按同样的颜色阈值获取右目初始框，`nominal` 使用真机原逻辑按 36 cm 和 20 cm 深度推算右框。框初始化后，每步都由左右两个 NanoTrack 独立更新。
+
+```bash
+source /opt/ros/lyrical/setup.bash
+export ROS_DOMAIN_ID=73 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+
+.venv/bin/python tools/grasp_servo/mujoco_approach.py
+.venv/bin/python tools/grasp_servo/mujoco_approach.py \
+  --right-init nominal --output out/mujoco_b601_dm_nominal
+```
+
+在图形桌面上运行时加 `--gui` 启动六格感知监视窗。监视窗分别显示 FastSAM、HGGD、左右目 NanoTrack、MuJoCo 真值深度和 SGBM 双目深度。运行结束后按 `R` 回放，按 `Q` 或 `Esc` 关闭。三维场景可用下文的 MuJoCo 原生窗口查看。 两幅深度预览共用左目有效搜索区，裁掉左侧 160 列并保留原始比例。ROS 深度话题及视觉计算仍使用完整帧。
+
+默认输出到 `out/mujoco_b601_dm/`，包含初始左图、结束时的双目跟踪框、场景总览和逐步真值 CSV。用仓库锁定的 URDF 从距球心约 276 mm 开始，两种初始化均通过仿真设定的 25 mm 真值容差。
+
+| 右目初始化 | 逼近结束真值距离（目标 100 mm） | 对中结束真值轴向距离（目标 50 mm） | 对中结束真值横向偏移 |
+|---|---:|---:|---:|
+| 图像 | 84.5 mm | 53.5 mm | 5.7 mm |
+| 固定深度 | 85.1 mm | 62.4 mm | 8.7 mm |
+
+## 完整抓取与 MuJoCo 三维查看器
+
+完整模式使用 [rebot-mujoco 分支](https://gitea.nstar.ltd/Antonio/rebot/src/branch/rebot-mujoco) 的三维状态镜像方式和 MoveIt2 配置。仿真从观察关节位开始，执行 FastSAM 选目标、双目 NanoTrack 逼近和对中、FastSAM 复测、HGGD 候选检测、张爪、预抓取、接近、闭爪、抬升和验证。对于仿真球体，融合深度和球半径用于估计球心，HGGD 排序用于选择夹爪闭合方向，最终位姿受桌面侧夹姿态约束。MuJoCo 检测到连续双侧指垫接触后启用夹持约束，验证抬升高度及物体相对夹爪的位移。这个流程使用运动学驱动的仿真手臂，MoveIt2 使用机器人自身碰撞模型。
+
+在同一个图形桌面的三个终端中使用相同的 ROS 域。完整模式需要 NanoTrack 权重、ONNX Runtime、Depth Anything V2、FastSAM 和 HGGD 权重。
+
+```bash
+git clone --depth 1 --branch rebot-mujoco git@gitea.nstar.ltd:Antonio/rebot.git .venv/rebot-mujoco
+.venv/bin/python -m pip install onnxruntime
+bash scripts/download_models.sh
+bash tools/hggd/setup.sh
+.venv/bin/python tools/grasp_servo/mujoco_moveit_config.py .venv/rebot-mujoco out/full_pick/moveit.yaml
+
+# 每个终端都先执行这两行
+source /opt/ros/lyrical/setup.bash
+export ROS_DOMAIN_ID=78 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+
+# 终端 1，MoveIt2 规划
+ros2 run moveit_ros_move_group move_group --ros-args --params-file out/full_pick/moveit.yaml
+
+# 终端 2，六格监视窗及完整抓取
+.venv/bin/python tools/grasp_servo/mujoco_approach.py --full-pick --moveit --gui --output out/full_pick
+
+# 终端 3，等终端 2 写出 scene.mjb 后打开原生三维窗口
+.venv/bin/python tools/grasp_servo/mujoco_viewer.py out/full_pick/scene.mjb
+```
+
+原生窗口从 ROS 2 的 `/mujoco/state` 读取仿真状态。鼠标左键拖动旋转视角，右键拖动平移，滚轮缩放。监视窗按 `R` 时，三维窗口同步回放对应状态。
+
+三维窗口同时显示 Seeed 官方 Gemini 2 相机外壳、镜头和 D435/Gemini 2 安装支架。安装变换来自随仓库保存的装配 URDF，装配根 `gripper_end` 对齐本项目的 `end_link`。在原生窗口的相机列表可选择 `gemini2_cad_left` 和 `gemini2_cad_right` 查看 CAD 名义视角，启动查看器时加 `--focus-wrist` 可近距离跟随腕部。抓取仍使用项目手眼标定的 `left` / `right`。相机网格只用于三维展示。
+
+手动模式在终端 2 的命令后加 `--select-target`。在左目图上拖出矩形，按 Enter 确认。FastSAM 用矩形匹配目标掩码，掩码框用于左目跟踪初始化，掩码框内的双目视差用于定位右目初始框。只有选出掩码、双目测量有效时才开始逼近。可用 `--target-box X Y W H` 直接提供 640×360 左目图的像素坐标，复现同一选目标流程。当前末端夹取使用仿真球体的几何约束。
+
+仿真深度默认保留原 SGBM 左目匹配参数，再做左右一致性检查。它从当前姿态渲染左右目的 URDF 夹爪掩码，排除夹爪与轮廓附近的像素。监视窗用灰色标记排除像素。单目先验补洞也遵循这个掩码。完整流程在约 100 mm 处缓存张爪观察位的目标掩码、深度和末端位姿。50 mm 处仅在目标掩码深度覆盖达到 25% 且中心至少有 20 个双目点时更新测量。在静止目标的仿真中，近距测量不足就使用缓存，无可靠测量就停止抓取。
+
+`depth_metrics.json` 用每一帧相同的 MuJoCo 真值比较原始 SGBM 和过滤结果，包括目标有效率、误差超过 10 mm 的目标像素比例，以及超近区域被误报有效的比例。用 `--baseline-depth` 可单独运行原始深度策略。
+
+## 末端定位误差仿真
+
+`--ik-bias-mm X Y Z` 在终端预抓取、进给和抬升的仿真执行层注入基座坐标系下固定的平移误差，每轴可设为 ±20 mm。感知和 NanoTrack 的逼近阶段继续使用原流程。根据受偏差影响的末端目标求出实际执行关节位置，MoveIt2 规划仍使用指令目标。
+
+```bash
+.venv/bin/python tools/grasp_servo/mujoco_approach.py --full-pick \
+  --ik-bias-mm 20 -20 20 --output out/ik_open
+
+.venv/bin/python tools/grasp_servo/mujoco_approach.py --full-pick \
+  --ik-bias-mm 20 -20 20 --visual-refine --output out/ik_refined
+```
+
+视觉修正使用标定后的外部双目相机观察夹爪上的三个色标，从 RGB 图三角化末端平移。每轮最多修正 20 mm，累计上限 40 mm，视觉残差在 3 mm 以内才继续进给。标记无法确认或修正不可达时结束该次抓取。MuJoCo 真值用于注入和评估，修正量来自外部相机测量。输出 `terminal_metrics.json` 记录视觉残差、实际进给终点误差和抬升结果。此实验验证静态平移偏差，姿态误差、随负载变化的挠曲和视野外的遮挡仍需要真机数据验证。
+
 ## 一键启停
 
 ```bash
@@ -31,9 +158,9 @@ bash tools/grasp_servo/start_session.sh
 bash tools/grasp_servo/stop_session.sh
 ```
 
-## 快速用法
+## 旧版分步用法
 
-全程只用 **OBJ 编号**，不需要测量像素 bbox：
+下列命令配合 `SERVO_MODE=legacy` 启动的会话使用。全程只用 **OBJ 编号**，不需要测量像素 bbox：
 
 ```bash
 # 宿主机直接调用（自动进容器并 source）
