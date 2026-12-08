@@ -22,7 +22,7 @@ from std_msgs.msg import Float64MultiArray, String
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from mujoco_gemini import GEMINI_VISUAL_GROUP, add_gemini_assembly
-from mujoco_polyhedra import estimate_side_grasp, populate
+from mujoco_polyhedra import add_sort_zones, classify_color, estimate_side_grasp, populate
 from mujoco_tool_observer import add_observation_rig, measure_tool
 from visual_approach import R_EC, T_EC, StereoApproach
 
@@ -34,6 +34,7 @@ FOCAL = HEIGHT / (2 * np.tan(np.deg2rad(FOV / 2)))
 START = [0.849, -0.872, -1.097, 1.175, 0.718, 0.947]
 JOINTS = [f"joint{i}" for i in range(1, 7)]
 WINDOW = "reBot B601-DM | Perception monitor"
+SORT_RELEASE_CLEARANCE = 0.015
 ROOT = Path(__file__).resolve().parents[2]
 FINGERS = ("finger_left", "finger_right")
 BALL_RADIUS = 0.025
@@ -62,7 +63,7 @@ def load_urdf(path):
     return spec
 
 
-def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotation=None):
+def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotation=None, sorting=False):
     """Add scene assets in memory around the unmodified robot model."""
     # URDF collision meshes use bit 1, objects and pads use bit 2, and the
     # additional finger and camera shells use bit 4. The bench accepts all three.
@@ -99,7 +100,8 @@ def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotat
     world = spec.worldbody
     box = mj.mjtGeom.mjGEOM_BOX
     floor_z = -0.28
-    top = float(target[2]) - BALL_RADIUS
+    loading_height = 0.035 if sorting else 0.
+    top = float(target[2]) - BALL_RADIUS - loading_height
     cx, cy = map(float, target[:2])
     placements = None
     if polyhedra_seed is None:
@@ -110,7 +112,7 @@ def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotat
                       size=[BALL_RADIUS, 0, 0], material="ball_rubber", mass=0.04,
                       contype=2, conaffinity=7, friction=[1.3, 0.04, 0.005])
     else:
-        placements = populate(spec, target, top, camera_rotation, polyhedra_seed)
+        placements = populate(spec, target, top, camera_rotation, polyhedra_seed, loading_height)
     if dynamic:
         spec.add_equality(name="grasp_hold", type=mj.mjtEq.mjEQ_WELD,
                           objtype=mj.mjtObj.mjOBJ_BODY, name1="end_link", name2="target_body",
@@ -131,12 +133,15 @@ def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotat
             finger.add_geom(name=name + "_pad", type=box,
                             pos=[-0.052, sign * 0.005, 0], size=[0.013, 0.005, 0.018],
                             group=3, friction=[1.5, 0.05, 0.005], contype=2, conaffinity=2)
-    world.add_geom(name="worktop", type=box, pos=[cx, cy, top - 0.013],
-                   size=[0.28, 0.31, 0.013], material="laminate", contype=2, conaffinity=7)
+    # Leave room behind the sorting worktop for the elbow to pass.
+    bench_x = cx + 0.077 if sorting else cx
+    half_x = 0.208 if sorting else 0.28
+    world.add_geom(name="worktop", type=box, pos=[bench_x, cy, top - 0.013],
+                   size=[half_x, 0.31, 0.013], material="laminate", contype=2, conaffinity=7)
     leg_height = (top - 0.026 - floor_z) / 2
     for i, (x, y) in enumerate(((-1, -1), (-1, 1), (1, -1), (1, 1))):
         world.add_geom(name=f"bench_leg_{i}", type=box,
-                       pos=[cx + x * (0.24), cy + y * 0.27, floor_z + leg_height],
+                       pos=[bench_x + x * (half_x - 0.04), cy + y * 0.27, floor_z + leg_height],
                        size=[0.019, 0.019, leg_height], rgba=[0.17, 0.20, 0.22, 1])
     world.add_geom(name="arm_pedestal", type=box, pos=[0, 0, floor_z / 2],
                    size=[0.13, 0.12, -floor_z / 2], rgba=[0.22, 0.25, 0.28, 1])
@@ -153,12 +158,16 @@ def add_workbench(spec, target, dynamic=False, polyhedra_seed=None, camera_rotat
                     pos=[0.8, 0.6, 0.65], dir=[-0.4, -0.5, -0.7],
                     ambient=[0.11, 0.13, 0.17], diffuse=[0.26, 0.32, 0.43],
                     specular=[0.12, 0.15, 0.18], castshadow=False)
-    return top, placements
+    if sorting:
+        world.add_geom(name="loading_stand", type=box, contype=2, conaffinity=7,
+                       pos=[cx, cy, top + loading_height / 2], size=[0.021, 0.021, loading_height / 2],
+                       rgba=[0.37, 0.37, 0.37, 1.])
+    return top, placements, add_sort_zones(spec, target, top, loading_height) if sorting else {}, loading_height
 
 
 class SimulatedArm(Node):
     def __init__(self, urdf_path, full_pick=False, filter_occlusion=True, observe_tool=False,
-                 polyhedra_seed=None, min_depth=None):
+                 polyhedra_seed=None, min_depth=None, sorting=False):
         super().__init__("nanotrack_mujoco")
         spec = load_urdf(urdf_path)
         end = spec.body("end_link")
@@ -174,8 +183,8 @@ class SimulatedArm(Node):
         end_data = data.body("end_link")
         end_rotation = end_data.xmat.reshape(3, 3)
         self.target = end_data.xpos + end_rotation @ [0.31, 0.025, 0.012]
-        self.table_z, self.placements = add_workbench(
-            spec, self.target, full_pick, polyhedra_seed, end_rotation @ R_EC)
+        self.table_z, self.placements, self.sort_zones, self.loading_height = add_workbench(
+            spec, self.target, full_pick, polyhedra_seed, end_rotation @ R_EC, sorting)
         self.min_depth = min_depth
         add_gemini_assembly(spec)
         if observe_tool:
@@ -226,7 +235,11 @@ class SimulatedArm(Node):
         self.target_id = self.model.geom("target").id
         self.target_body_id = self.model.body("target_body").id
         self.table_id = self.model.geom("worktop").id
-        self.support_ids = {self.table_id}
+        self.zone_ids = {name: self.model.geom(f"sort_zone_{index}").id
+                         for index, name in enumerate(self.sort_zones)}
+        self.support_ids = {self.table_id, *self.zone_ids.values()}
+        if self.sort_zones:
+            self.support_ids.add(self.model.geom("loading_stand").id)
         self.object_ids = {self.target_id}
         if self.placements:
             self.object_ids.update(self.model.geom(item["name"]).id for item in self.placements)
@@ -456,7 +469,7 @@ class SimulatedArm(Node):
         self.data.eq_active[equation] = 1
         return rel_position
 
-    def unexpected_contact(self, data, closing=False):
+    def unexpected_contact(self, data, closing=False, ignore_unheld_target=False):
         """Find a penetrating scene contact, allowing support and the intended pinch."""
         environment = self.object_ids | self.support_ids
         carried = closing and bool(data.eq_active[self.model.equality("grasp_hold").id])
@@ -468,6 +481,8 @@ class SimulatedArm(Node):
             if b in self.robot_collision_ids or a == self.target_id:
                 a, b = b, a
             if a in self.robot_collision_ids and b in environment:
+                if ignore_unheld_target and not carried and b == self.target_id:
+                    continue
                 if (closing and b == self.target_id
                         and self.model.geom_bodyid[a] in finger_bodies):
                     continue
@@ -485,7 +500,7 @@ class SimulatedArm(Node):
         print(f"COLLISION blocked {names[0]} / {names[1]} "
               f"({self.last_collision['penetration_mm']:.2f} mm penetration)", flush=True)
 
-    def check_trajectory(self, samples, close):
+    def check_trajectory(self, samples, close, ignore_unheld_target=False):
         data = self.collision_data
         data.qpos[:] = self.data.qpos
         data.qvel[:] = 0
@@ -504,13 +519,13 @@ class SimulatedArm(Node):
                 data.qpos[address:address + 3] = end.xpos + end.xmat.reshape(3, 3) @ relative[:3]
                 mj.mju_mulQuat(data.qpos[address + 3:address + 7], end.xquat, relative[3:])
             mj.mj_forward(self.model, data)
-            collision = self.unexpected_contact(data, close)
+            collision = self.unexpected_contact(data, close, ignore_unheld_target)
             if collision is not None:
                 self.report_collision(collision)
                 return False
         return True
 
-    def step_grasp(self, hold_arm, seconds, close, attach=False):
+    def step_grasp(self, hold_arm, seconds, close, attach=False, opening=None, on_motion=None):
         target_id = self.target_id
         pads = self.pad_ids
         bilateral_frames = 0
@@ -528,16 +543,20 @@ class SimulatedArm(Node):
                 self.data.qfrc_applied[self.finger_dofs] = np.clip(160 * error - damping, -1.2, 1.2)
             else:
                 opened = np.array([0.0285, -0.0285])
+                if opening is not None:
+                    opened = opening + (opened - opening) * ((step + 1) / steps)
                 self.data.qpos[self.finger_qpos] = opened
                 self.data.qvel[self.finger_dofs] = 0
                 self.data.qfrc_applied[self.finger_dofs] = 0
             mj.mj_step(self.model, self.data)
-            collision = self.unexpected_contact(self.data, close)
+            collision = self.unexpected_contact(self.data, close or opening is not None)
             if collision is not None:
                 mj.mj_setState(self.model, self.data, previous, state_kind)
                 mj.mj_forward(self.model, self.data)
                 self.report_collision(collision)
                 return -1
+            if on_motion is not None and step % 5 == 4:
+                on_motion(self.model.opt.timestep * 5)
             if attach:
                 touching = {int(g) for pair in self.data.contact.geom for g in pair if target_id in pair}
                 bilateral_frames = bilateral_frames + 1 if pads <= touching else 0
@@ -666,6 +685,7 @@ class SimServo(StereoApproach, Node):
         self.trackr_pub = self.create_publisher(String, "/servo/track_r", 10)
         self.path = []
         self.on_move = None
+        self.on_terminal_motion = None
         self.boxes = {}
         self.track_frames = {}
         for attr, topic in (("rgb", "/servo/track"), ("right", "/servo/track_r")):
@@ -708,7 +728,7 @@ class SimServo(StereoApproach, Node):
             finish = sim.data.qpos[sim.addresses].copy()
             sim.data.qpos[sim.addresses] = start
             mj.mj_forward(sim.model, sim.data)
-            if not self.grasp_move(finish, close=False):
+            if not self.grasp_move(finish, close=False, on_motion=self.on_terminal_motion):
                 return False
         else:
             self.refresh()
@@ -795,6 +815,15 @@ class SimServo(StereoApproach, Node):
         x, y, w, h = measurement.bbox
         rgb, depth = measurement.rgb, measurement.fused_depth
         self.sim.seg_overlay = measurement.segmentation
+        color = None
+        if self.sim.sort_zones:
+            color = classify_color(rgb, measurement.mask)
+            if color is None:
+                print("SORT stopped: target color could not be identified", flush=True)
+                return False
+            self.terminal_metrics["sort_color"] = color
+            print(f"SORT classified target from masked wrist RGB as {color}", flush=True)
+            show_stage(f"CLASSIFY | {color}")
         show_stage("HGGD | grasp candidates")
         detector = HGGD(str(ROOT / "tools/hggd/vendor/hggd_checkpoint.pth"))
         roi = (x - 35, y - 35, x + w + 35, y + h + 35)
@@ -815,7 +844,8 @@ class SimServo(StereoApproach, Node):
         footprint_yaw = None
         if sim.placements:
             geometry = estimate_side_grasp(measurement.mask, measurement.stereo_depth, self.K,
-                                           cam, origin, sim.table_z)
+                                           cam, origin, sim.table_z + (
+                                               sim.loading_height if sim.target_id == sim.model.geom("target").id else 0.))
             if geometry is None:
                 print("GRASP REFUSED: could not estimate the top surface from wrist stereo", flush=True)
                 return False
@@ -845,7 +875,7 @@ class SimServo(StereoApproach, Node):
         if sim.step_grasp(sim.data.qpos[sim.addresses].copy(), 0.15, close=False) < 0:
             return False
         show_stage("OPEN | gripper")
-        pad_offset = 0.052
+        pad_offset = 0.044 if color else 0.052
         # Approach above the table, then lower the horizontal finger pads.
         # Rank reachable tabletop orientations by the HGGD closing direction.
         angles = np.deg2rad([0, 15, -15, 30, -30, 45, -45])
@@ -853,7 +883,10 @@ class SimServo(StereoApproach, Node):
             face_yaw = (footprint_yaw + np.pi / 4) % (np.pi / 2) - np.pi / 4
             angles = face_yaw + np.deg2rad([0, 10, -10])
         axes = [np.array([np.cos(a), np.sin(a), 0.]) for a in angles]
-        axes.sort(key=lambda axis: -abs(float(np.cross(up, axis) @ closing)))
+        if color and footprint_yaw is not None:
+            axes[1:] = sorted(axes[1:], key=lambda axis: -abs(float(np.cross(up, axis) @ closing)))
+        else:
+            axes.sort(key=lambda axis: -abs(float(np.cross(up, axis) @ closing)))
         for axis in axes:
             yaw = np.cross(up, axis)
             grip = center + axis * pad_offset
@@ -866,6 +899,15 @@ class SimServo(StereoApproach, Node):
             q_grip = sim.solve_grasp_ik(grip, quat, seed=q_pre)
             if q_grip is None or not sim.check_trajectory([q_pre, q_grip], close=False):
                 continue
+            if color is not None:
+                offset = np.r_[sim.sort_zones[color] - center[:2],
+                               0. if sim.target_id == sim.model.geom("target").id else sim.loading_height]
+                destination = grip + offset
+                q_transfer = sim.solve_grasp_ik(destination + 0.050 * up, quat, seed=q_grip)
+                q_release = sim.solve_grasp_ik(destination + SORT_RELEASE_CLEARANCE * up, quat, seed=q_transfer)
+                if (q_transfer is None or q_release is None
+                        or not sim.check_trajectory([q_transfer, q_release], close=False, ignore_unheld_target=True)):
+                    continue
             show_stage("PRE-GRASP | moving above the target")
             if self.terminal_move(pre, quat, close=False, solution=q_pre):
                 break
@@ -880,8 +922,8 @@ class SimServo(StereoApproach, Node):
             if correction is None:
                 return False
         show_stage("APPROACH | lowering the open gripper")
-        if not self.terminal_move(grip, quat, close=False, correction=correction,
-                                  solution=q_grip if not self.refine_position else None):
+        if not self.lower_or_lift(grip, quat, close=False, correction=correction,
+                                  solution=q_grip, straight=color is not None):
             print("APPROACH failed")
             return False
         grip_error = float(np.linalg.norm(sim.pose()[1] - grip) * 1000)
@@ -890,7 +932,8 @@ class SimServo(StereoApproach, Node):
         print("APPROACH object", sim.data.xpos[sim.target_body_id].round(4),
               "pads", [sim.data.geom(name + "_pad").xpos.round(4).tolist() for name in FINGERS], flush=True)
         show_stage("CLOSE | closing the finger pads")
-        bilateral = sim.step_grasp(sim.data.qpos[sim.addresses].copy(), 0.45, close=True, attach=True)
+        bilateral = sim.step_grasp(sim.data.qpos[sim.addresses].copy(), 0.45, close=True, attach=True,
+                                   on_motion=self.on_terminal_motion)
         self.refresh()
         if bilateral < 0:
             return False
@@ -902,7 +945,8 @@ class SimServo(StereoApproach, Node):
             return False
         print("ATTACH MuJoCo weld activated after bilateral pad contact", flush=True)
         show_stage("LIFT | raising the object")
-        if not self.terminal_move(grip + up * 0.05, quat, close=True, correction=correction):
+        if not self.lower_or_lift(grip + up * 0.05, quat, close=True, correction=correction,
+                                  straight=color is not None):
             print("LIFT failed")
             return False
         contacts = sim.step_grasp(sim.data.qpos[sim.addresses].copy(), 0.45, close=True)
@@ -918,7 +962,62 @@ class SimServo(StereoApproach, Node):
         drift = np.linalg.norm(rel_pos - sim.model.eq_data[equation, 3:6])
         self.terminal_metrics["grasp_frame_drift_mm"] = float(drift * 1000)
         print(f"VERIFY grasp-frame displacement={drift:.4f} m", flush=True)
-        return lift >= 0.035 and drift <= 0.01
+        if lift < 0.035 or drift > 0.01:
+            return False
+        if color is None:
+            return True
+        return self.place_sorted(color, quat, correction, destination, q_transfer, q_release, show_stage)
+
+    def place_sorted(self, color, quat, correction, destination, q_transfer, q_release, show_stage):
+        sim = self.sim
+        up = np.array([0., 0., 1.])
+        above = destination + 0.050 * up
+        place = destination + SORT_RELEASE_CLEARANCE * up
+        show_stage(f"TRANSFER | carrying to the {color} zone")
+        if not self.terminal_move(above, quat, close=True, correction=correction,
+                                  solution=q_transfer if not self.refine_position else None):
+            return False
+        show_stage("PLACE | lowering the held object")
+        if not self.lower_or_lift(place, quat, close=True, correction=correction, solution=q_release, straight=True):
+            return False
+        show_stage("RELEASE | opening the gripper")
+        sim.data.eq_active[sim.model.equality("grasp_hold").id] = 0
+        hold = sim.data.qpos[sim.addresses].copy()
+        opening = sim.data.qpos[sim.finger_qpos].copy()
+        if sim.step_grasp(hold, 0.40, close=False, opening=opening, on_motion=self.on_terminal_motion) < 0:
+            return False
+        show_stage("RETREAT | lifting the empty gripper")
+        if not self.lower_or_lift(above, quat, close=False, correction=correction, solution=q_transfer, straight=True):
+            return False
+        target_position = sim.data.xpos[sim.target_body_id].copy()
+        zone = sim.sort_zones[color]
+        dx, dy = target_position[:2] - zone
+        on_zone = any(set(contact.geom) == {sim.zone_ids[color], sim.target_id} for contact in sim.data.contact)
+        inside = max(abs(dx), abs(dy)) <= 0.021
+        self.terminal_metrics.update(sort_zone_center_m=zone.tolist(), sorted_object_position_m=target_position.tolist(),
+                                     sorted_object_on_zone=bool(on_zone), sorted_in_zone=bool(inside))
+        print(f"SORT VERIFY zone={color} center error={np.hypot(dx, dy)*1000:.1f} mm "
+              f"inside={inside} zone_contact={on_zone}", flush=True)
+        if inside and on_zone:
+            show_stage(f"VERIFIED | object released in the {color} zone")
+        return inside and on_zone
+
+    def lower_or_lift(self, position, quat, close, correction, solution=None, straight=False):
+        if not straight or self.refine_position or np.any(self.position_bias):
+            return self.terminal_move(position, quat, close, correction,
+                                      solution=solution if not self.refine_position else None)
+        sim = self.sim
+        _, start = sim.pose()
+        seed = sim.data.qpos[sim.addresses].copy()
+        count = max(1, int(np.ceil(np.linalg.norm(position - start) / 0.004)))
+        waypoints = []
+        for fraction in np.linspace(0, 1, count + 1)[1:]:
+            seed = sim.solve_grasp_ik(start + (position - start) * fraction, quat, seed=seed)
+            if seed is None:
+                print("TERMINAL Cartesian segment has an unreachable waypoint", flush=True)
+                return False
+            waypoints.append(seed)
+        return self.grasp_move(waypoints[-1], close, on_motion=self.on_terminal_motion, waypoints=waypoints)
 
     def terminal_move(self, position, quat, close, correction=None, solution=None):
         """Apply the experiment's translation bias after computing a command."""
@@ -933,7 +1032,7 @@ class SimServo(StereoApproach, Node):
             if physical is None:
                 print("TERMINAL injected position is outside the reachable workspace")
                 return False
-        return self.grasp_move(nominal, close, applied_finish=physical)
+        return self.grasp_move(nominal, close, applied_finish=physical, on_motion=self.on_terminal_motion)
 
     def refine_terminal_position(self, desired, quat, rotation, show_stage):
         correction = np.zeros(3)
@@ -1023,10 +1122,11 @@ class SimServo(StereoApproach, Node):
         self.scene_ids = current
         return True
 
-    def grasp_move(self, finish, close, applied_finish=None):
+    def grasp_move(self, finish, close, applied_finish=None, on_motion=None, waypoints=None):
         sim = self.sim
         start = sim.data.qpos[sim.addresses].copy()
-        waypoints = self.plan(start, finish) if self.plan_client is not None else [finish]
+        if waypoints is None:
+            waypoints = self.plan(start, finish) if self.plan_client is not None else [finish]
         if not waypoints:
             return False
         if applied_finish is not None:
@@ -1049,7 +1149,9 @@ class SimServo(StereoApproach, Node):
             if sim.step_grasp(sample, 0.012, close) < 0:
                 self.refresh()
                 return False
-            if i % 6 == 0:
+            if on_motion is not None:
+                on_motion(0.012)
+            elif i % 6 == 0:
                 sim.publish_state()
         self.refresh()
         return True
@@ -1065,10 +1167,11 @@ class SimServo(StereoApproach, Node):
 
 
 class SimulationWindow:
-    def __init__(self, servo):
+    def __init__(self, servo, terminal_slowdown=1.):
         self.servo = servo
         self.frames = []
         self.closed = False
+        self.terminal_slowdown = terminal_slowdown
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW, 1100, 655)
 
@@ -1122,8 +1225,19 @@ class SimulationWindow:
         cv2.putText(layout, f"Distance {distance * 1000:.1f} mm   Axis {axial * 1000:.1f} mm   "
                     f"Lateral {lateral * 1000:.1f} mm    |    R: replay   Q: close",
                     (16, y + 63), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (200, 200, 200), 1, cv2.LINE_AA)
-        self.frames.append((layout, sim.state_vector()))
+        self.frames.append((layout, sim.state_vector(), 400))
         self.present(layout, 250)
+
+    def terminal_motion(self, seconds):
+        if self.closed:
+            return
+        frame = self.frames[-1][0]
+        sim = self.servo.sim
+        state = sim.state_vector()
+        delay = max(1, round(seconds * self.terminal_slowdown * 1000))
+        sim.publish_state(state)
+        self.frames.append((frame, state, delay))
+        self.present(frame, delay)
 
     def present(self, frame, delay):
         cv2.imshow(WINDOW, frame)
@@ -1139,9 +1253,9 @@ class SimulationWindow:
                 publish()
                 last_publish = time.monotonic()
             if self.present(self.frames[-1][0], 80) in (ord("r"), ord("R")):
-                for frame, state in self.frames:
+                for frame, state, delay in self.frames:
                     self.servo.sim.publish_state(state)
-                    self.present(frame, 400)
+                    self.present(frame, delay)
                     if self.closed:
                         break
 
@@ -1162,6 +1276,9 @@ def main():
     parser.add_argument("--baseline-depth", action="store_true", help="Use the original stereo pipeline for comparison")
     parser.add_argument("--gui", action="store_true", help="Show the live simulation and keep it open for replay")
     parser.add_argument("--polyhedra-seed", type=int, help="Run a workbench scene with four randomized polyhedra")
+    parser.add_argument("--sort-color", action="store_true", help="After picking, place the object in its color zone")
+    parser.add_argument("--terminal-slowdown", type=float, default=1.,
+                        help="Wall-clock slowdown for terminal movement and replay in GUI mode")
     parser.add_argument("--min-depth-mm", type=float, help="Apply a minimum optical depth to simulated wrist stereo")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--select-target", action="store_true",
@@ -1183,6 +1300,10 @@ def main():
         parser.error("--moveit is supported with --full-pick")
     if args.polyhedra_seed is not None and (args.polyhedra_seed < 0 or not args.full_pick):
         parser.error("--polyhedra-seed requires a nonnegative seed and --full-pick")
+    if args.sort_color and args.polyhedra_seed is None:
+        parser.error("--sort-color requires --polyhedra-seed")
+    if not (np.isfinite(args.terminal_slowdown) and args.terminal_slowdown >= 1):
+        parser.error("--terminal-slowdown must be finite and at least 1")
     if args.min_depth_mm is not None and not (np.isfinite(args.min_depth_mm) and args.min_depth_mm > 0):
         parser.error("--min-depth-mm must be finite and positive")
     if not args.urdf.is_file():
@@ -1196,7 +1317,8 @@ def main():
         sys.path.insert(0, str(ROOT / "depth"))
         sim = SimulatedArm(args.urdf, args.full_pick, not args.baseline_depth,
                            args.visual_refine or np.any(args.ik_bias_mm),
-                           args.polyhedra_seed, None if args.min_depth_mm is None else args.min_depth_mm / 1000)
+                           args.polyhedra_seed, None if args.min_depth_mm is None else args.min_depth_mm / 1000,
+                           args.sort_color)
         if args.gui:
             model_file = args.output / "scene.mjb"
             mj.mj_saveModel(sim.model, str(model_file), None)
@@ -1209,7 +1331,7 @@ def main():
             from mono_fusion import MonoDepth
             sim.mono = MonoDepth(str(ROOT / "depth/models/depth_anything_v2_small.onnx"), side=224)
         servo.refresh()
-        window = SimulationWindow(servo) if args.gui else None
+        window = SimulationWindow(servo, args.terminal_slowdown) if args.gui else None
         stage = "Approach | 100 mm"
         if window is not None:
             window.show("Initial observation")
@@ -1259,6 +1381,9 @@ def main():
         stage = "Align | 50 mm"
         aligned = False
         if approach:
+            if window is not None and args.terminal_slowdown > 1:
+                window.show(stage)
+                servo.on_terminal_motion = window.terminal_motion
             align_box = servo.observe(servo.boxes.get("rgb", initial_bbox)) if selected is not None else servo.bbox(servo.rgb)
             aligned = servo.align_dist(align_box, hold=0, right_bbox=seed_right(align_box))
         for _ in range(4):
@@ -1275,6 +1400,8 @@ def main():
         alignment_ok = abs(axial - 0.05) <= 0.025 and lateral <= 0.025
         passed = approach and approach_ok and aligned and alignment_ok
         if args.full_pick and passed:
+            if window is not None:
+                servo.on_terminal_motion = window.terminal_motion
             passed = servo.pick_target(lambda label: window.show(label) if window is not None else None,
                                        args.output,
                                        servo.boxes.get("rgb") if selected is not None else None,
@@ -1290,7 +1417,8 @@ def main():
         if args.full_pick:
             terminal = dict(servo.terminal_metrics, passed=bool(passed),
                             injected_bias_mm=list(args.ik_bias_mm), visual_refine=args.visual_refine,
-                            last_blocked_collision=sim.last_collision)
+                            last_blocked_collision=sim.last_collision,
+                            terminal_slowdown=args.terminal_slowdown if args.gui else 1.)
             (args.output / "terminal_metrics.json").write_text(json.dumps(terminal, indent=2) + "\n")
         (args.output / "depth_metrics.json").write_text(json.dumps(stages_metrics, indent=2) + "\n")
         np.savez_compressed(args.output / "final_depth.npz", gt_m=sim.latest_gt,

@@ -4,7 +4,7 @@ import mujoco as mj
 import numpy as np
 
 
-def populate(spec, anchor, table_z, camera_rotation, seed):
+def populate(spec, anchor, table_z, camera_rotation, seed, loading_height=0.):
     world = spec.worldbody
     rng = np.random.default_rng(seed)
     right = camera_rotation[:2, 0].copy()
@@ -16,6 +16,10 @@ def populate(spec, anchor, table_z, camera_rotation, seed):
     # Leave space between footprints and between the target and its neighbors
     # for the open gripper. Jitter both position and orientation within each area.
     regions = [(0.0, 0.0), (-0.104, -0.058), (0.106, -0.046), (0.042, -0.145)]
+    if loading_height:
+        # Keep the loading side of the table and both destination areas clear.
+        regions = [(0., 0.), (0.020, 0.168), (0.010, -0.208), (0.145, -0.183)]
+        right, forward = np.eye(2)
     colors = ([0.13, 0.54, 0.37, 1], [0.41, 0.25, 0.80, 1], [0.16, 0.50, 0.93, 1])
     shapes = list(zip((3, 5, 6), colors))
     rng.shuffle(shapes)
@@ -26,7 +30,7 @@ def populate(spec, anchor, table_z, camera_rotation, seed):
         yaw = rng.uniform(-0.14, 0.14) if index == 0 else rng.uniform(-np.pi, np.pi)
         half_height = 0.025 if index == 0 else rng.uniform(0.017, 0.031)
         name = "target" if index == 0 else f"polyhedron_{index}"
-        pos = [*xy, table_z + half_height]
+        pos = [*xy, table_z + half_height + (loading_height if index == 0 else 0.)]
         quat = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
         body = world.add_body(name=name + "_body", pos=pos, quat=quat)
         body.add_freejoint()
@@ -53,6 +57,30 @@ def populate(spec, anchor, table_z, camera_rotation, seed):
             shape = {3: "triangular prism", 5: "pentagonal prism", 6: "hexagonal prism"}[sides]
         placements.append(dict(name=name, shape=shape, position_m=pos, yaw_deg=float(np.rad2deg(yaw))))
     return placements
+
+
+def add_sort_zones(spec, anchor, table_z, height):
+    zones = {
+        "orange": (anchor[:2] + [0.018, -0.103], [0.66, 0.53, 0.42, 1.]),
+        "blue-green-purple": (anchor[:2] + [0.144, 0.104], [0.28, 0.41, 0.68, 1.]),
+    }
+    for index, (xy, color) in enumerate(zones.values()):
+        spec.worldbody.add_geom(
+            name=f"sort_zone_{index}", type=mj.mjtGeom.mjGEOM_BOX, contype=2, conaffinity=7,
+            pos=[*xy, table_z + height / 2], size=[0.046, 0.046, height / 2], rgba=color)
+    return {name: xy for name, (xy, _) in zones.items()}
+
+
+def classify_color(rgb, mask):
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV)
+    hue = hsv[mask & (hsv[:, :, 1] >= 125) & (hsv[:, :, 2] >= 55), 0]
+    if hue.size < 50:
+        return None
+    orange = np.mean((hue <= 24) | (hue >= 174))
+    cool = np.mean((hue >= 38) & (hue <= 155))
+    if max(orange, cool) < 0.75:
+        return None
+    return "orange" if orange > cool else "blue-green-purple"
 
 
 def estimate_side_grasp(mask, stereo_depth, intrinsics, camera_rotation, camera_origin, table_z):

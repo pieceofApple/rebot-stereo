@@ -136,6 +136,8 @@ ros2 run moveit_ros_move_group move_group --ros-args --params-file out/full_pick
 
 `--min-depth-mm` 按左目光轴过滤计算深度，MuJoCo 真值深度可在监视窗对比。`workbench.json` 记录目标及各物体起止位置，`terminal_metrics.json` 记录接触、抬升、夹持漂移和最近一次被 MuJoCo 拦截的碰撞。候选姿态受阻时尝试其它夹持方向，找不到可执行姿态时停止抓取。
 
+加入 `--sort-color --terminal-slowdown 4` 可在带取料台和分拣台的场景中做一次分拣。程序从 FastSAM 掩膜内的 RGB 判断颜色，抬升后搬运至对应台面，释放并撤离，再验证物体落在目标区域内且接触台面。GUI 从 50 mm 对中开始按设定倍率放慢三维动作，按 `R` 可回放中间状态。
+
 三维窗口同时显示 Seeed 官方 Gemini 2 相机外壳、镜头和 D435/Gemini 2 安装支架。安装变换来自随仓库保存的装配 URDF，装配根 `gripper_end` 对齐本项目的 `end_link`。在原生窗口的相机列表可选择 `gemini2_cad_left` 和 `gemini2_cad_right` 查看 CAD 名义视角，启动查看器时加 `--focus-wrist` 可近距离跟随腕部。抓取使用项目手眼标定的 `left` / `right`，外壳和支架网格参与场景碰撞检测。
 
 手动模式在终端 2 的命令后加 `--select-target`。在左目图上拖出矩形，按 Enter 确认。FastSAM 用矩形匹配目标掩码，掩码框用于左目跟踪初始化，掩码框内的双目视差用于定位右目初始框。只有选出掩码、双目测量有效时才开始逼近。可用 `--target-box X Y W H` 直接提供 640×360 左目图的像素坐标，复现同一选目标流程。当前末端夹取使用仿真球体的几何约束。
