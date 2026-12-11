@@ -21,7 +21,10 @@ for i in range(1,7):
 import time
 t0=time.time()
 while (len(motor)<6 or "q" not in q) and time.time()-t0<8: rclpy.spin_once(n,timeout_sec=0.1)
-bad={i:c for i,(c,_t) in motor.items() if c not in (0,1)}
+if len(motor) != 6 or "q" not in q:
+    print("REFUSE incomplete joint or motor feedback")
+    sys.exit(2)
+bad={i:c for i,(c,_t) in motor.items() if c != 1}
 if bad: print("REFUSE motors",bad); sys.exit(2)
 for i,(lo,hi) in enumerate(SAFE):
     if not (lo-1e-3 <= target[i] <= hi+1e-3):
@@ -58,5 +61,19 @@ eh=et.send_goal_async(eg); rclpy.spin_until_future_complete(n,eh,timeout_sec=10)
 gh2=eh.result(); print("exec accepted",gh2 is not None and gh2.accepted)
 er=gh2.get_result_async(); rclpy.spin_until_future_complete(n,er,timeout_sec=40)
 eres=er.result(); print("exec code",eres.result.error_code.val)
-print("final",np.round(q["q"],3).tolist())
+q.pop("q", None)
+deadline = time.monotonic() + 2.0
+arrived = False
+while time.monotonic() < deadline:
+    rclpy.spin_once(n, timeout_sec=0.1)
+    if "q" in q and np.all(np.abs(q["q"] - target) <= 0.05):
+        arrived = True
+        break
+if "q" in q:
+    print("final", np.round(q["q"], 3).tolist())
+    if not arrived:
+        print("Goal not reached, joint errors (rad):", np.round(q["q"] - target, 3).tolist())
+else:
+    print("No joint feedback after trajectory execution")
 n.destroy_node(); rclpy.shutdown()
+sys.exit(0 if eres.result.error_code.val == 1 and arrived else 1)

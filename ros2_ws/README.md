@@ -327,9 +327,9 @@ ros2 topic echo /rebot_stereo_grasp/executor_events
 
 ### 接真机
 
-B601-RS 默认通过 SocketCAN 的 `can0` 使用 ROS 2 驱动。用
-`bash tools/grasp_servo/start_session.sh` 同时启动 RS MoveIt，或用
-`bash scripts/start_arm.sh` 单独启动驱动。
+仓库的真机脚本默认使用 B601-DM。B601-RS 通过 SocketCAN 的 `can0` 连接，可用
+`MODEL=rs bash tools/grasp_servo/start_session.sh` 同时启动 RS MoveIt，或用
+`MODEL=rs bash scripts/start_arm.sh` 单独启动驱动。
 
 #### B601-DM 串口启动
 

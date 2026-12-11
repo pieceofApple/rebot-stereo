@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Start the B601-RS ROS driver over SocketCAN. MODEL=dm selects MCU-serial.
+# Start the B601-DM ROS driver over MCU-serial. MODEL=rs selects SocketCAN.
 #
 # The driver enables the arm on startup. For DM, first scan and read the
 # current pose through the serial bridge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MODEL="${MODEL:-rs}"
+MODEL="${MODEL:-dm}"
 IMAGE="${IMAGE:-rebotarm-ros2:jazzy-vision}"
 ASSUME_YES="${ASSUME_YES:-0}"
 BAUD="${BAUD:-921600}"

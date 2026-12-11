@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Start the B601-RS driver and matching MoveIt/TF and FK state writer.
-# MODEL=dm brings up the original full grasp session:
+# Start the B601-DM grasp session:
 #   driver container -> motor enable -> MoveIt2 (TF) -> fused-depth pipeline
 #   -> web panel -> state writer
+# MODEL=rs starts the RS driver, MoveIt/TF and FK state writer.
 #
 # Usage:
 #   bash tools/grasp_servo/start_session.sh
@@ -17,7 +17,7 @@ ROOT="$PWD"
 
 IMAGE="${IMAGE:-rebotarm-ros2:jazzy-vision}"
 NAME="${NAME:-rebot-arm-driver}"
-MODEL="${MODEL:-rs}"
+MODEL="${MODEL:-dm}"
 ARM_DEV="${ARM_DEV:-}"
 CAM_DEV="${CAM_DEV:-}"
 SKIP_DRIVER="${SKIP_DRIVER:-0}"

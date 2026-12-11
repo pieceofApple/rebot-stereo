@@ -22,7 +22,7 @@ ARM_JOINTS = tuple(f"joint{i}" for i in range(1, 7))
 
 
 class StateWriter(Node):
-    def __init__(self, arm_model):
+    def __init__(self, arm_model, arm_namespace="rebotarm"):
         super().__init__("handeye_state_writer")
         variant = arm_model.upper()
         urdf = SDK / "urdf" / variant / "urdf" / f"ReBot_Arm_{variant}.urdf"
@@ -35,7 +35,8 @@ class StateWriter(Node):
         self.q = None
         self.stamp = 0.0
         self.create_subscription(
-            JointState, "/rebotarm/joint_states", self.on_js, qos_profile_sensor_data
+            JointState, f"/{arm_namespace.strip('/')}/joint_states",
+            self.on_js, qos_profile_sensor_data
         )
         self.create_timer(0.05, self.tick)
 
@@ -71,10 +72,11 @@ class StateWriter(Node):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("rs", "dm"), default="rs")
+    parser.add_argument("--model", choices=("rs", "dm"), default="dm")
+    parser.add_argument("--arm-namespace", default="rebotarm")
     args = parser.parse_args()
     rclpy.init()
-    n = StateWriter(args.model)
+    n = StateWriter(args.model, args.arm_namespace)
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:
