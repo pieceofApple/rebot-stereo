@@ -31,7 +31,7 @@ index 159a143..65a336e 100644
        groups:
          arm:
            joints: [joint1, joint2, joint3, joint4, joint5, joint6]
-@@ -47,8 +51,17 @@ models:
+@@ -47,12 +51,21 @@ models:
            joints: [gripper]
        gripper:
          position_limits:
@@ -49,7 +49,13 @@ index 159a143..65a336e 100644
 +          force_deadband: 0.02
        control:
          arm_control_mode: mit
-         mit_kp: [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]
+-        mit_kp: [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]
+-        mit_kd: [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
++        mit_kp: [50.0, 165.0, 160.0, 50.0, 50.0, 50.0]
++        mit_kd: [3.0, 10.5, 10.5, 5.0, 4.0, 4.0]
+       gravity_compensation:
+         kp: 2.0
+         kd: 1.0
 diff --git a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf b/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
 index 22a3715..b867458 100644
 --- a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
@@ -433,7 +439,7 @@ index c613496..d5359be 100644
                  codes.append(int(st.status_code if st is not None else 0))
              except Exception:
                  codes.append(0)
-@@ -561,20 +734,200 @@ class HardwareManager:
+@@ -561,20 +734,201 @@ class HardwareManager:
      # ------------------------------------------------------------------
  
      @_locked
@@ -588,6 +594,7 @@ index c613496..d5359be 100644
 +                    max_step = self._gripper_max_step
 +                    if grasp_effort is not None and kp > 0:
 +                        max_step += max(0.0, grasp_effort - limit) / kp
++                        max_step = max(max_step, grasp_effort / kp)
 +                    clipped = position + float(np.clip(clipped - position,
 +                                                       -max_step, self._gripper_max_step))
 +                ceiling = limit
@@ -642,7 +649,7 @@ index c613496..d5359be 100644
              if self.gripper_reached_target():
                  return True
              time.sleep(0.02)
-@@ -583,15 +936,26 @@ class HardwareManager:
+@@ -583,15 +937,26 @@ class HardwareManager:
      def set_gripper_position(
          self,
          position: float,
@@ -671,7 +678,7 @@ index c613496..d5359be 100644
          pos = float(self._gripper_group.get_positions()[0])
          vel = float(self._gripper_group.get_velocities(request_feedback=False)[0])
          status = 0
-@@ -606,9 +970,19 @@ class HardwareManager:
+@@ -606,9 +971,19 @@ class HardwareManager:
          return float(pos), float(vel), float(torque), status
  
      def gripper_reached_target(self) -> bool:
@@ -691,7 +698,7 @@ index c613496..d5359be 100644
          return abs(pos - self._gripper_target_position) < _GRIPPER_GOAL_TOLERANCE_RAD
  
      @_locked
-@@ -733,8 +1107,15 @@ class HardwareManager:
+@@ -733,8 +1108,15 @@ class HardwareManager:
              self._arm_group.mode_pos_vel()
          self._arm_group.enable()
          if self.has_gripper:
