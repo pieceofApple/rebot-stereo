@@ -58,6 +58,7 @@ class StereoCamera(Node):
         self.declare_parameter("stereo_depth_topic", "/stereo/depth_stereo")
         self.declare_parameter("frame_id", "camera_optical")
         self.declare_parameter("depth_mode", "fused")
+        self.declare_parameter("reliable_stream", False)
 
         root = _find_repo_root()
         sys.path.insert(0, str(root / "depth"))
@@ -91,9 +92,10 @@ class StereoCamera(Node):
                 self.get_logger().warn("mono prior disabled: %s" % exc)
 
         qos = QoSProfile(
-            depth=1,
+            depth=5 if self._p("reliable_stream") else 1,
             history=HistoryPolicy.KEEP_LAST,
-            reliability=ReliabilityPolicy.BEST_EFFORT,
+            reliability=(ReliabilityPolicy.RELIABLE if self._p("reliable_stream")
+                         else ReliabilityPolicy.BEST_EFFORT),
         )
         self._rgb_pub = self.create_publisher(Image, self._p("rgb_topic"), qos)
         self._depth_pub = self.create_publisher(Image, self._p("depth_topic"), qos)

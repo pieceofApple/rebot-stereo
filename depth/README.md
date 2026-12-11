@@ -24,14 +24,13 @@
 d_stereo = 左目 SGBM + 右目 LR 一致性 + speckle/median
 m        = Depth Anything V2 相对逆深度
 d_mono   = a*m + b          在 d_stereo 有效像素上稳健拟合
-d_fused  = d_stereo（有效处），否则 d_refined
+d_fused  = d_stereo（有效处），空洞在双目锚点之间做分段线性插值
 d_refined= d_mono + smooth(d_stereo - d_mono)
 ```
 
 - `d_stereo`：米制最可信，弱纹理/遮挡处有空洞；
 - `d_mono`：连续、轮廓清晰，绝对尺度靠全局拟合；
-- `d_fused`：双目有效处直接用 SGBM，空洞用 refined 补；默认方案，
-  与 MuJoCo 仿真的 `fusion_mode:=fused` 一致；
+- `d_fused`：保留有效 SGBM 视差。对空洞按单目逆深度查找相邻的实测双目视差锚点并线性插值，锚点范围外保留空洞；
 - `d_refined`：以 mono 为骨架，只把双目残差的低频部分回灌，
   连续且保留全局米制尺度。
 

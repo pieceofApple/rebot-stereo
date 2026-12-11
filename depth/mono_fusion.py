@@ -6,8 +6,8 @@
 1. SGBM stereo：左目视差，米制锚点，纹理好时精度高，但弱纹理/遮挡会空洞。
 2. mono prior：Depth Anything V2 / MiDaS 的相对逆深度，经 a*m+b 对齐到视差域。
    连续、轮廓清晰，但绝对尺度靠全局拟合，局部可能偏。
-3. fused（默认，与 MuJoCo 仿真的 fusion_mode:=fused 一致）：
-       d_stereo 有效处用双目，空洞处用 refined（mono 骨架 + 双目残差）。
+3. fused（默认）：
+       d_stereo 有效处用双目，空洞处在双目锚点之间对单目视差做分段线性插值。
        既保留双目的米制精度，又用连续的单目先验补洞。
 4. refined：以 mono 为骨架，用双目残差的平滑场做局部校正：
        d_refined = d_mono + smooth(d_stereo - d_mono)
@@ -181,7 +181,7 @@ def _pava(y, w):
 
 def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
                        z_min_mm=150.0, z_max_mm=1000.0, mode="monotone",
-                       n_bins=32, min_bin=40, near_weight=True):
+                       n_bins=32, min_bin=40, near_weight=True, bounded=False):
     """Fit mono relative depth -> stereo disparity, restricted to the workspace.
 
     Problems this solves at close range:
@@ -198,7 +198,7 @@ def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
     z = np.zeros_like(disp, dtype=np.float32)
     k = disp > 0
     z[k] = fx * baseline_mm / disp[k]
-    fit = valid & (disp > 0) & (z >= z_min_mm) & (z <= z_max_mm)
+    fit = valid & np.isfinite(mono) & (disp > 0) & (z >= z_min_mm) & (z <= z_max_mm)
     if roi is not None:
         x0, y0, x1, y1 = [int(v) for v in roi]
         roi_mask = np.zeros_like(fit)
@@ -211,6 +211,8 @@ def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
     stats = dict(mode=mode, n_fit=int(fit.sum()), n_valid=int(valid.sum()),
                  z_min_mm=float(z_min_mm), z_max_mm=float(z_max_mm),
                  a=1.0, b=0.0, saturation=0.0, z_median_mm=0.0)
+    if x.size < 100 and bounded:
+        return np.zeros_like(disp), stats
     if x.size < 100:
         a, b = robust_affine(mono, disp, valid)
         pred = a * mono + b
@@ -241,9 +243,13 @@ def fit_mono_disparity(mono, disp, valid, nd, fx, baseline_mm, roi=None,
                 keep = np.concatenate([[True], np.diff(cx) > 1e-6])
                 cx, cy, cw = cx[keep], cy[keep], cw[keep]
                 cy = _pava(cy, cw)
-                pred = np.interp(mono, cx, cy)
+                if bounded and len(cx) < 3:
+                    return np.zeros_like(disp), stats
+                pred = np.interp(mono, cx, cy, **({"left": 0, "right": 0} if bounded else {}))
                 a, b = (np.polyfit(cx, cy, 1) if len(cx) >= 2
                         else (1.0, 0.0))
+            elif bounded:
+                return np.zeros_like(disp), stats
             else:
                 a, b = robust_affine(mono, disp, valid)
                 pred = a * mono + b
@@ -283,7 +289,7 @@ def left_right_consistency(left, right, max_difference=2.0):
     return (left > 0) & (reverse < 0) & (np.abs(left + reverse) < max_difference)
 
 
-def build_disparity(lr, rr, nd):
+def build_disparity(lr, rr, nd, *, speckle_window=200, min_component=100):
     """左目 SGBM + LR 一致性 + speckle/median。
 
     没有 cv2.ximgproc 时，用 minDisparity=-nd 的第二个 SGBM 代替
@@ -297,7 +303,7 @@ def build_disparity(lr, rr, nd):
         minDisparity=0, numDisparities=nd, blockSize=bs,
         P1=8 * 3 * bs * bs, P2=64 * 3 * bs * bs,
         disp12MaxDiff=1, preFilterCap=63, uniquenessRatio=8,
-        speckleWindowSize=200, speckleRange=2,
+        speckleWindowSize=speckle_window, speckleRange=2,
         mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
     matcher = cv2.StereoSGBM_create(**params)
     dl = matcher.compute(gl, gr)
@@ -319,7 +325,7 @@ def build_disparity(lr, rr, nd):
 
     f = dl.copy()
     f[~valid] = 0
-    cv2.filterSpeckles(f, 0, 100, 2)
+    cv2.filterSpeckles(f, 0, min_component, 2)
     f = cv2.medianBlur(f, 5)
     f[~valid] = 0
     return f.astype(np.float32) / 16.0
@@ -413,9 +419,12 @@ def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
                                          / d_mono[zm])) if zm.any() else 0.0))
 
     d_refined = refine_mono(d_mono, d_stereo, valid, nd, sigma=sigma)
-    # MuJoCo 仿真的 fused 方案：双目有效处直接取 SGBM，空洞用
-    # refined（mono 骨架 + 双目残差）补，避免 mono 在有效区的局部尺度偏差。
-    d_fused = np.where(valid, d_stereo, d_refined)
+    # Interpolate the monocular prior between measured stereo anchors only.
+    d_filled, _ = fit_mono_disparity(
+        m, d_stereo, valid, nd, rect["focal_px"], rect["baseline_mm"],
+        roi=fit_roi, z_min_mm=max(fit_z_min, min_depth_mm), z_max_mm=fit_z_max,
+        mode="monotone", near_weight=True, bounded=True)
+    d_fused = np.where(valid, d_stereo, d_filled)
 
     return dict(left=lr, right=rr, rect=rect, nd=nd,
                 d_stereo=d_stereo, d_mono=d_mono,
