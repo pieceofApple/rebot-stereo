@@ -1,0 +1,5 @@
+# Orca 项目设置
+# 打开本工作区时自动开一个 Codex 标签；只对本项目生效，其他项目不受影响。
+defaultTabs:
+  - title: Codex
+    command: codex
