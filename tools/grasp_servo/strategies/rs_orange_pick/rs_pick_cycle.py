@@ -195,15 +195,28 @@ class Cycle(Node):
         result = handle.get_result_async()
         duration = trajectory.points[-1].time_from_start
         deadline = time.monotonic() + duration.sec + duration.nanosec * 1e-9 + 15
+        grip_shift_started = None
         try:
             while not result.done():
                 self.poll(0.04)
                 grip = self.health()
                 if on_feedback is not None:
                     on_feedback()
-                if grip_position is not None and (abs(grip.position - grip_position) > 0.09
-                                                  or abs(grip.torque) > 0.50):
-                    raise RuntimeError("Grip feedback changed during lift")
+                if grip_position is not None:
+                    now = time.monotonic()
+                    displacement = grip.position - grip_position
+                    if abs(displacement) > 0.09:
+                        if grip_shift_started is None:
+                            grip_shift_started = now
+                        elif now - grip_shift_started >= 0.08:
+                            raise RuntimeError(f"Grip opening changed by {displacement:+.3f} rad during lift "
+                                               f"({grip_position:.3f} -> {grip.position:.3f} rad)")
+                    else:
+                        grip_shift_started = None
+                    torque = self.recent_hold_torque(now)
+                    if torque is not None and torque > 0.50:
+                        raise RuntimeError(f"Grip torque remained high during lift "
+                                           f"(median {torque:.3f} N·m, latest {grip.torque:+.3f} N·m)")
                 if time.monotonic() > deadline:
                     raise RuntimeError("RS trajectory timed out")
         except (RuntimeError, KeyboardInterrupt):
@@ -213,15 +226,16 @@ class Cycle(Node):
             raise RuntimeError(f"RS trajectory failed: {result.result().result.error_string}")
         self.poll(0.25)
 
-    def move_joints(self, target, label, tolerance=0.025):
+    def move_joints(self, target, label, tolerance=0.025, *,
+                    velocity=0.09, acceleration=0.08, endpoint_ramp=0.0, launch_ramp=0.0):
         start = self.joint_position()
         request = GetMotionPlan.Request()
         plan = request.motion_plan_request
         plan.group_name = "arm"
         plan.num_planning_attempts = 5
         plan.allowed_planning_time = 5.0
-        plan.max_velocity_scaling_factor = 0.09
-        plan.max_acceleration_scaling_factor = 0.08
+        plan.max_velocity_scaling_factor = velocity
+        plan.max_acceleration_scaling_factor = acceleration
         plan.start_state.is_diff = True
         plan.goal_constraints = [Constraints(joint_constraints=[
             JointConstraint(joint_name=name, position=value, tolerance_above=0.01,
@@ -230,7 +244,30 @@ class Cycle(Node):
         result = self.call(self.joint_planner, request).motion_plan_response
         if result.error_code.val != 1:
             raise RuntimeError(f"MoveIt failed to plan {label}")
-        self.execute(result.trajectory.joint_trajectory, start)
+        trajectory = result.trajectory.joint_trajectory
+        if (endpoint_ramp or launch_ramp) and trajectory.points:
+            # Stretch time toward both endpoints while preserving MoveIt's
+            # collision-checked positions. The RS action interpolates position
+            # samples using these timestamps.
+            end = trajectory.points[-1].time_from_start
+            duration = end.sec + end.nanosec * 1e-9
+            if duration <= 0:
+                raise RuntimeError(f"MoveIt returned no timed trajectory for {label}")
+            launch_window = min(duration, 1.5)
+            for point in trajectory.points:
+                stamp = point.time_from_start
+                elapsed = stamp.sec + stamp.nanosec * 1e-9
+                progress = elapsed / duration
+                extra = endpoint_ramp * (1 + np.sqrt(progress) - np.sqrt(1 - progress))
+                # The extra stretch levels off before cruise, leaving the
+                # later inter-point intervals and the final braking ramp intact.
+                launch_progress = min(1.0, elapsed / launch_window)
+                extra += launch_ramp * launch_progress * (2 - launch_progress)
+                stamp.sec, stamp.nanosec = divmod(round((elapsed + extra) * 1e9), 10**9)
+                point.velocities = []
+                point.accelerations = []
+            print(f"{label} planned trajectory: {duration + 2 * endpoint_ramp + launch_ramp:.2f} s", flush=True)
+        self.execute(trajectory, start)
         error = float(np.max(abs(self.joint_position() - target)))
         if error > tolerance:
             raise RuntimeError(f"{label} incomplete, joint error {error:.3f} rad")
@@ -244,12 +281,33 @@ class Cycle(Node):
             self.poll(0.05)
         raise RuntimeError("RS end pose is unavailable")
 
-    def lift(self, height, *, holding=False):
+    def return_to_zero(self):
+        joints = self.joint_position()
+        if np.max(abs(joints)) <= 0.060:
+            print("RS zero pose already verified", flush=True)
+            return
+        if np.max(abs(joints - OBSERVATION)) > 0.09:
+            self.lift(0.04)
+            self.move_joints(OBSERVATION, "RS observation pose")
+        self.move_joints(np.zeros(6), "RS zero pose", tolerance=0.060,
+                         velocity=0.16, acceleration=0.11, endpoint_ramp=0.45)
+
+    def recent_hold_torque(self, now):
+        samples = [abs(value) for stamp, value in self.torque if now - stamp <= 0.12]
+        return statistics.median(samples) if len(samples) >= 3 else None
+
+    def lift(self, height, *, holding=False, on_feedback=None):
         start = self.joint_position()
         origin = self.end_pose()
         grip = self.health(idle=True)
-        if holding and not -0.45 < grip.torque < -0.08:
-            raise RuntimeError("Grip load is unavailable before lifting")
+        if holding:
+            self.poll(0.12)
+            grip = self.health(idle=True)
+            torque = self.recent_hold_torque(time.monotonic())
+            if torque is None:
+                raise RuntimeError("Insufficient gripper torque feedback before lift")
+        if holding and torque > 0.50:
+            raise RuntimeError("Gripper torque exceeds the lift limit")
         goal = Pose()
         goal.position.x = origin.translation.x
         goal.position.y = origin.translation.y
@@ -269,7 +327,7 @@ class Cycle(Node):
         if plan.error_code.val != 1 or plan.fraction < 0.999:
             raise RuntimeError("Vertical lift trajectory is incomplete")
         self.execute(plan.solution.joint_trajectory, start,
-                     grip_position=grip.position if holding else None)
+                     grip_position=grip.position if holding else None, on_feedback=on_feedback)
         displacement = self.end_pose().translation.z - origin.translation.z
         if displacement < height - 0.008:
             raise RuntimeError(f"Height feedback only increased {displacement * 1000:.1f} mm")
@@ -368,26 +426,42 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     starting_point = parser.add_mutually_exclusive_group()
     starting_point.add_argument("--reset-only", action="store_true", help="release and return the six axes to zero")
+    starting_point.add_argument("--setdown-return", type=Path, metavar="RUN_DIR",
+                                help="return to the saved contact pose, release on the base, and return to zero")
     starting_point.add_argument("--resume-observation", action="store_true",
                                 help="resume after a verified stop at the RS observation pose")
     starting_point.add_argument("--verify-lift", action="store_true",
                                 help="resume a cycle that stopped after closing on an orange")
+    parser.add_argument("--setdown-measure-clearance-only", action="store_true",
+                        help="retrace the measured contact pose with clearance reported for diagnostics")
     parser.add_argument("--execute", action="store_true", required=True, help="send commands to the real RS arm")
     args = parser.parse_args()
+    if args.setdown_measure_clearance_only and not args.setdown_return:
+        parser.error("--setdown-measure-clearance-only requires --setdown-return")
 
     rclpy.init()
-    cycle = Cycle()
+    if args.reset_only or args.setdown_return:
+        sys.path.insert(0, str(STRATEGY_DIR.parent / "rs_segmented_pick"))
+        from segmented_cycle import SegmentedCycle
+        cycle = SegmentedCycle()
+    else:
+        cycle = Cycle()
     try:
         cycle.sync()
         if args.verify_lift:
             cycle.verify_lift()
             return
         if args.reset_only:
-            cycle.open_gripper(2.75)
-            if np.max(abs(cycle.joint_position() - OBSERVATION)) > 0.09:
-                cycle.lift(0.04)
-                cycle.move_joints(OBSERVATION, "RS observation pose")
-            cycle.move_joints((0.0,) * 6, "RS zero pose", tolerance=0.060)
+            if cycle.health(idle=True).position < 2.73:
+                cycle.open_gripper(2.75)
+            cycle.return_to_zero()
+            return
+        if args.setdown_return:
+            directory = args.setdown_return
+            if not directory.is_absolute():
+                directory = GRASP_SERVO_DIR.parents[1] / directory
+            cycle.set_down_on_support(directory, measure_clearance_only=args.setdown_measure_clearance_only)
+            cycle.return_to_zero()
             return
 
         if args.resume_observation:

@@ -25,6 +25,7 @@ case "$stage" in
     ;;
 esac
 exec docker exec -e RS_JOINT3_VERIFY_MAX_C="${RS_JOINT3_VERIFY_MAX_C:-}" \
+    -e FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-/workspace/tools/grasp_servo/fastdds_stereo_udp.xml}" \
     -w /workspace/tools/grasp_servo "$container" bash -c '
     set -e
     source /opt/ros/jazzy/setup.bash

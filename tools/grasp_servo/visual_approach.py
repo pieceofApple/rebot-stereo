@@ -1,4 +1,5 @@
 """Shared stereo NanoTrack approach and alignment loops."""
+from itertools import count
 from pathlib import Path
 import time
 
@@ -75,9 +76,10 @@ class StereoApproach:
         Rd = np.eye(3) + np.sin(step) * K + (1.0 - np.cos(step)) * (K @ K)
         return self._quat_from_R(Rd @ R), ang
 
-    def _update_stereo_track(self, left, right, params, verify):
-        ok, left_box = left.update(self.rgb)
-        right_ok, right_box = right.update(self.right)
+    def _update_stereo_track(self, left, right, params, verify, *, images=None):
+        left_image, right_image = (self.rgb, self.right) if images is None else images
+        ok, left_box = left.update(left_image)
+        right_ok, right_box = right.update(right_image)
         if verify is not None:
             left_box, right_box, frame = verify(left_box if ok else None, right_box if right_ok else None)
             if frame is not None:
@@ -199,7 +201,8 @@ class StereoApproach:
         return reached
 
     def approach_dist(self, bbox, stop_dist=0.10, max_iter=40, hold=90.0,
-                      init_frame=None, right_bbox=None, init_right_frame=None, verify_target=None, depth_step=None):
+                      init_frame=None, right_bbox=None, init_right_frame=None, verify_target=None,
+                      depth_step=None, track_in_motion=False):
         """Move straight along the gripper-axis-origin -> object line until the
         fingertip is `stop_dist` from the object.  No absolute IK target: each
         step is an offset from the current pose, turned into a MoveIt2 target."""
@@ -229,9 +232,42 @@ class StereoApproach:
         zs = []
         fails = 0
         reached = False
-        for it in range(max_iter):
-            self.spin(0.05)
-            tr, tr_r, ok, bbl, okr, bbr = self._update_stereo_track(tr, tr_r, pr, verify_target)
+        tracked_frame = None
+        tracked_boxes = None
+
+        def update_while_moving():
+            nonlocal tracked_frame, tracked_boxes
+            if self.rgb_pair is None:
+                return None
+            stamp, left_image, right_image, _ = self.rgb_pair
+            if tracked_frame is not None and stamp <= tracked_frame:
+                return False
+            _, _, ok, left_box, okr, right_box = self._update_stereo_track(
+                tr, tr_r, pr, None, images=(left_image, right_image))
+            tracked_frame = stamp
+            tracked_boxes = (left_box if ok else None, right_box if okr else None)
+            return tracked_boxes if ok and okr else None
+
+        for it in (count() if max_iter is None else range(max_iter)):
+            if track_in_motion and tracked_boxes is not None and tracked_frame == self.last_frame_stamp:
+                bbl, bbr = tracked_boxes
+                ok, okr = bbl is not None, bbr is not None
+                if verify_target is not None:
+                    bbl, bbr, frame = verify_target(bbl, bbr)
+                    if frame is not None:
+                        tr = cv2.TrackerNano_create(pr)
+                        tr_r = cv2.TrackerNano_create(pr)
+                        tr.init(frame.rgb, frame.bbox)
+                        tr_r.init(frame.right, bbr)
+                    ok = okr = True
+            else:
+                if not track_in_motion:
+                    self.spin(0.05)
+                tr, tr_r, ok, bbl, okr, bbr = self._update_stereo_track(tr, tr_r, pr, verify_target)
+            tracked_boxes = None
+            tracked_frame = self.last_frame_stamp if track_in_motion else None
+            if depth_step is not None and (not ok or not okr):
+                raise RuntimeError("coarse approach requires consistent binocular tracking")
             x, y, bw, bh = bbl
             xr, yr, wr, hr = bbr
             try:
@@ -266,7 +302,8 @@ class StereoApproach:
                 if len(zs) > 3: zs.pop(0)
                 z = float(np.median(zs))
             if depth_step is not None:
-                if depth_step(z, bbl, bbr):
+                if (depth_step(z, bbl, bbr, update_while_moving) if track_in_motion
+                        else depth_step(z, bbl, bbr)):
                     return True
                 continue
             Pcam = np.array([(u - cx) / fx * z, (v - cy) / self.K[1, 1] * z, z])

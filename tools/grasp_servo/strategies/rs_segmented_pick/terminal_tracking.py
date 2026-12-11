@@ -48,8 +48,10 @@ class TerminalTrack:
             shift = rotation @ offset + translation - offset
             yield intrinsics @ (rotation + np.outer(shift, [0, 0, 1]) / self.depth) @ inverse
 
-    def reproject(self, left, right, intrinsics, previous_pose, current_pose):
+    def reproject(self, left, right, intrinsics, previous_pose, current_pose, *, maximum_depth=0.36):
         """Warp the verified patches to the new view before a longer arm move."""
+        if len(self.pairs) < 6:
+            raise RuntimeError("Too few stereo correspondences to reproject")
         frames, points, centers = [], [], []
         for eye, (frame, homography) in enumerate(zip(
                 self.frames, self.view_warps(intrinsics, previous_pose, current_pose))):
@@ -60,7 +62,7 @@ class TerminalTrack:
         original = self.frames, self.pairs, self.centers
         self.frames, self.pairs, self.centers = frames, np.stack(points, axis=1), np.asarray(centers)
         try:
-            return self.update(left, right, refresh_depth=True, maximum_depth=0.36)
+            return self.update(left, right, refresh_depth=True, maximum_depth=maximum_depth)
         except RuntimeError:
             self.frames, self.pairs, self.centers = original
             raise

@@ -1,6 +1,7 @@
 """Move from RS zero to observation and publish a FastSAM target-selection image."""
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -11,6 +12,7 @@ import numpy as np
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+from std_srvs.srv import Trigger
 
 HERE = Path(__file__).resolve().parent
 ORANGE_DIR = HERE.parent / "rs_orange_pick"
@@ -24,48 +26,59 @@ from hardware_wrist_feedback import image_array
 
 class TargetPrep(SegmentedCycle):
     def __init__(self):
+        self.frames = {key: {} for key in ("left", "right", "depth", "stereo_depth")}
         super().__init__()
-        self.depth_msg = None
-        self.stereo_depth_msg = None
         self.create_subscription(Image, "/rebot_hardware/stereo/depth_stereo",
-                                 lambda msg: setattr(self, "stereo_depth_msg", msg),
+                                 partial(self.record_frame, "stereo_depth"),
                                  qos_profile_sensor_data)
         self.create_subscription(Image, "/rebot_hardware/stereo/depth",
-                                 lambda msg: setattr(self, "depth_msg", msg),
+                                 partial(self.record_frame, "depth"),
                                  qos_profile_sensor_data)
 
         self.observe(CameraInfo, "/rebot_hardware/stereo/left/camera_info", "left_info")
         self.observe(CameraInfo, "/rebot_hardware/stereo/right/camera_info", "right_info")
+        self.depth_request = self.create_client(Trigger, "/rebot_hardware/stereo/request_depth")
+
+    def observe(self, msg_type, topic, key, qos=qos_profile_sensor_data):
+        if key in ("left", "right"):
+            self.create_subscription(msg_type, topic, partial(self.record_frame, key), qos)
+        else:
+            super().observe(msg_type, topic, key, qos)
+
+    def record_frame(self, key, msg):
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        frames = self.frames[key]
+        frames[stamp] = msg
+        if len(frames) > 48:
+            del frames[min(frames)]
+        self.latest[key] = (msg, time.monotonic())
 
 
 def synced_frames(node, timeout=5.0, *, require_depth=True, require_stereo_depth=False):
-    capture_start = node.get_clock().now().nanoseconds / 1e9
+    capture_start = node.get_clock().now().nanoseconds
+    keys = ["left", "right"]
+    if require_depth or require_stereo_depth:
+        keys.append("depth")
+    if require_stereo_depth:
+        keys.append("stereo_depth")
     deadline = time.monotonic() + timeout
+    request_at = time.monotonic() + 0.65
+    requested = False
     while time.monotonic() < deadline:
         node.poll(0.05)
-        left = node.latest.get("left", (None, 0))[0]
-        right = node.latest.get("right", (None, 0))[0]
-        depth = node.depth_msg
-        stereo_depth = node.stereo_depth_msg
-        if require_stereo_depth and stereo_depth is None:
-            continue
-        if left is None or right is None or (require_depth and depth is None):
-            continue
-        def stamp(msg):
-            return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        stamps = [stamp(left), stamp(right)]
-        if require_depth:
-            stamps.append(stamp(depth))
-        if require_stereo_depth:
-            stamps.append(stamp(stereo_depth))
-            if len(set(stamps)) != 1:
-                continue
-        if min(stamps) >= capture_start and max(abs(t - stamps[0]) for t in stamps) <= 0.035:
+        stamps = set.intersection(*(set(node.frames[key]) for key in keys))
+        stamp = max(stamps, default=0)
+        if stamp >= capture_start:
+            images = [image_array(node.frames[key][stamp], node.frames[key][stamp].encoding) for key in keys]
             if require_stereo_depth:
-                return (image_array(left, "bgr8"), image_array(right, "bgr8"),
-                        image_array(depth, depth.encoding), image_array(stereo_depth, stereo_depth.encoding))
-            return (image_array(left, "bgr8"), image_array(right, "bgr8"),
-                    image_array(depth, depth.encoding) if require_depth else None, stamps[0])
+                return tuple(images)
+            if not require_depth:
+                images.append(None)
+            return (*images, stamp / 1e9)
+        if (len(keys) > 2 and not requested and time.monotonic() >= request_at
+                and node.depth_request.service_is_ready()):
+            node.depth_request.call_async(Trigger.Request())
+            requested = True
     raise RuntimeError("No fresh synchronized left/right/depth frame")
 
 
@@ -93,7 +106,7 @@ def main():
         opened = node.open_gripper(args.open_rad)
         print(f"Gripper observation opening: {opened:.3f} rad", flush=True)
         if not args.at_observation:
-            node.move_joints(OBSERVATION, "RS observation pose")
+            node.raise_to_observation()
 
         left, right, depth, stamp = synced_frames(node)
         model = FastSAM("/workspace/yolo/FastSAM-s.pt")

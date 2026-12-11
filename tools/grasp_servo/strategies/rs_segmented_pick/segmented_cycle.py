@@ -1,5 +1,6 @@
 """Gripper service integration for the RS segmented-pick stages."""
 
+import json
 import statistics
 import time
 
@@ -8,18 +9,22 @@ from geometry_msgs.msg import Pose
 from moveit_msgs.srv import GetCartesianPath
 from rebotarm_msgs.srv import GripperCommand, SetGripper
 
-from rs_pick_cycle import Cycle
+from rs_pick_cycle import Cycle, OBSERVATION
+from rs_support_clearance import path_clearance, require_clearance
 from rs_temperature import check_joint3_temperature
 
 
 OPEN_TARGET = 4.50
 MIN_OPEN_TARGET = 4.10
 POSITION_TOLERANCE = 0.030
+SETDOWN_HEIGHT_TOLERANCE_M = 0.008
+DEFAULT_HOLD_TORQUE_NM = 0.45
 
 
 class SegmentedCycle(Cycle):
     # The empty gripper settled at approximately 0.030 rad on the bench.
     closed_tolerance = 0.040
+    hold_torque_nm = DEFAULT_HOLD_TORQUE_NM
 
     def __init__(self):
         super().__init__()
@@ -41,9 +46,61 @@ class SegmentedCycle(Cycle):
         check_joint3_temperature()
         return super().health(idle=idle)
 
-    def nudge_horizontal(self, displacement, *, clearance=None):
-        self.move_terminal_step([*displacement, 0.0], max_distance=0.006,
-                                clearance=clearance)
+    def raise_to_observation(self):
+        self.move_joints(OBSERVATION, "RS observation pose", velocity=0.20,
+                         acceleration=0.10, endpoint_ramp=0.60, launch_ramp=0.45)
+
+    def measured_tool_pose(self):
+        pose = self.end_pose()
+        xyz = pose.translation
+        rotation = pose.rotation
+        return np.array([xyz.x, xyz.y, xyz.z]), np.array([rotation.x, rotation.y, rotation.z, rotation.w])
+
+    def set_down_on_support(self, directory, *, measure_clearance_only=False):
+        check_path = path_clearance if measure_clearance_only else require_clearance
+        try:
+            saved = json.loads((directory / "setdown_pose.json").read_text())
+            guard = json.loads((directory / "support_guard.json").read_text())
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Could not load the measured set-down pose and support plane: {exc}") from exc
+        target = np.asarray(saved["position_base_m"], dtype=float)
+        rotation = np.asarray(saved["orientation_xyzw"], dtype=float)
+        lift_distance = float(saved["requested_lift_m"])
+        if (target.shape != (3,) or rotation.shape != (4,) or not np.isfinite(target).all()
+                or not np.isclose(np.linalg.norm(rotation), 1., atol=0.01) or not 0.01 <= lift_distance <= 0.05):
+            raise RuntimeError("Invalid saved set-down pose")
+        current, current_rotation = self.measured_tool_pose()
+        if (np.linalg.norm(current[:2] - target[:2]) > 0.008
+                or abs(float(current_rotation @ rotation)) < np.cos(np.deg2rad(1.5))):
+            raise RuntimeError("Current tool pose is outside the saved vertical set-down path")
+        descent = float(current[2] - target[2])
+        if not -0.012 <= descent <= lift_distance + 0.008:
+            raise RuntimeError("Current tool height is outside the saved set-down path")
+        delta = np.array([0., 0., -descent])
+        clearance = check_path(guard, current, delta)
+        if abs(descent) >= 0.001:
+            self.move_terminal_step(delta, max_distance=lift_distance + 0.008, clearance=clearance)
+        self.sync()
+        actual, _ = self.measured_tool_pose()
+        if abs(actual[2] - target[2]) > SETDOWN_HEIGHT_TOLERANCE_M:
+            self.poll(0.4)
+            actual, _ = self.measured_tool_pose()
+        remaining = float(target[2] - actual[2])
+        if SETDOWN_HEIGHT_TOLERANCE_M < abs(remaining) <= 0.012:
+            correction = np.array([0., 0., remaining])
+            clearance = check_path(guard, actual, correction)
+            print(f"Set-down height correction {remaining * 1000:+.1f} mm", flush=True)
+            self.move_terminal_step(correction, clearance=clearance)
+            self.sync()
+            self.poll(0.4)
+            actual, _ = self.measured_tool_pose()
+        height_error = float(actual[2] - target[2])
+        if abs(height_error) > SETDOWN_HEIGHT_TOLERANCE_M:
+            raise RuntimeError(f"Set-down height error {height_error * 1000:+.1f} mm")
+        clearance = check_path(guard, actual, [0., 0., 0.])
+        print(f"Set-down height error {height_error * 1000:+.1f} mm, "
+              f"estimated support clearance {clearance * 1000:.1f} mm", flush=True)
+        print(f"Release opening: {self.open_gripper(OPEN_TARGET):.3f} rad", flush=True)
 
     def move_terminal_step(self, displacement, *, max_distance=0.012, clearance=None, on_feedback=None, orientation=None):
         distance = float(np.linalg.norm(displacement))
@@ -70,12 +127,14 @@ class SegmentedCycle(Cycle):
         request.avoid_collisions = True
         velocity, acceleration = 0.03, 0.025
         if clearance is not None:
-            if clearance >= 0.040:
-                velocity, acceleration = 0.10, 0.085
+            if clearance >= 0.065 and distance >= 0.020:
+                velocity, acceleration = 0.18, 0.145
+            elif clearance >= 0.040:
+                velocity, acceleration = 0.13, 0.105
             elif clearance >= 0.022:
-                velocity, acceleration = 0.07, 0.055
+                velocity, acceleration = 0.09, 0.070
             else:
-                velocity, acceleration = 0.045, 0.035
+                velocity, acceleration = 0.055, 0.045
         request.max_velocity_scaling_factor = velocity
         request.max_acceleration_scaling_factor = acceleration
         plan = self.call(self.cartesian_planner, request)
@@ -175,16 +234,21 @@ class SegmentedCycle(Cycle):
 
     def hold_contact(self, position, *, angle_ambiguous=False):
         self.torque.clear()
+        effort = self.hold_torque_nm
+        offset = 0.025 if effort <= 0.25 else 0.05
+        target = max(0.001, position - offset)
         result = self.call(self.gripper_client, SetGripper.Request(
-            position=max(0.001, position - 0.025), max_effort=0.25), timeout=5)
+            position=target, max_effort=effort), timeout=5)
         if not result.success and result.reached_position <= 0.0:
             raise RuntimeError("Driver rejected the contact hold command")
         self.poll(0.25)
         held = self.health(idle=True)
         recent = [value for stamp, value in self.torque if time.monotonic() - stamp < 0.25]
-        if (len(recent) < 3 or not -0.35 <= statistics.median(recent) <= -0.10
-                or abs(held.position - position) > 0.020):
-            raise RuntimeError("Contact was detected but sustained grip force could not be confirmed")
-        status = "Hold active, awaiting visual contact verification" if angle_ambiguous else "Contact and hold confirmed"
+        maximum = min(0.50, effort + 0.10)
+        if (len(recent) < 3 or abs(statistics.median(recent)) > maximum
+                or not target - 0.020 <= held.position <= position + 0.020):
+            raise RuntimeError("Gripper feedback outside the bounded contact hold range")
+        status = ("Hold active, awaiting visual contact verification" if angle_ambiguous
+                  else "Contact detected; bounded hold active")
         print(f"{status} at {held.position:.3f} rad, "
               f"torque {statistics.median(recent):+.3f} N·m", flush=True)

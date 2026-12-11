@@ -14,8 +14,9 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 from rs_jaw_axis import axis_point_at_depth, jaw_axis_optical, open_jaw_depth_mask, project_axis_point, stereo_target_view
-from rs_support_clearance import (RaisedSupportUnresolved, confirm_raised_support, local_engagement_height,
-                                  raised_support_height, select_grasp_descent)
+from rs_support_clearance import (RaisedSupportUnresolved, central_engagement_height, confirm_raised_support,
+                                  fit_tabletop_plane, local_engagement_height, raised_support_height,
+                                  select_grasp_descent)
 from rs_tip_calibration import load_calibrated_tips
 from rs_temperature import check_joint3_temperature
 from strategies.rs_segmented_pick.stereo_alignment import matched_target_points, silhouette_depth_pairs
@@ -95,6 +96,8 @@ def parser_args():
                         help="Same-run wide-view support measurement for close-view confirmation")
     parser.add_argument("--rs-support-guard-save", type=Path,
                         help="Check the local raised support and save the fingertip clearance floor")
+    parser.add_argument("--rs-measure-clearance-only", action="store_true",
+                        help="report support clearance without limiting the RS relative grasp path")
     parser.add_argument("--rs-relative-preview-save", type=Path,
                         help="Save the checked RS relative displacement without moving")
     parser.add_argument("--rs-max-step-mm", type=float,
@@ -109,6 +112,8 @@ def parser_args():
                         help="End RS IBVS when a near, centered stereo frame is ready for the terminal approach")
     parser.add_argument("--rs-handoff-save", type=Path,
                         help="write the final tracked bbox/depth after an RS IBVS handoff")
+    parser.add_argument("--rs-handheld-follow", action="store_true",
+                        help="follow a moving target at reduced speed and wait at stand-off for it to settle")
     parser.add_argument("--rs-target-hsv", nargs=6, type=int, metavar="HSV",
                         help="Lower and upper HSV bounds for an RS IBVS target selected by --bbox")
     parser.add_argument("--rs-coarse-steps", type=int, choices=range(1, 4), default=1)
@@ -148,6 +153,8 @@ def parser_args():
         parser.error("--rs-handoff requires --arm-model rs --rs-ibvs")
     if args.rs_handoff_save is not None and not args.rs_handoff:
         parser.error("--rs-handoff-save requires --rs-handoff")
+    if args.rs_handheld_follow and args.rs_handoff_save is None:
+        parser.error("--rs-handheld-follow requires a saved handoff")
     if args.rs_target_hsv is not None:
         lower, upper = args.rs_target_hsv[:3], args.rs_target_hsv[3:]
         if (args.arm_model != "rs" or not (args.rs_ibvs or args.rs_relative) or args.bbox is None
@@ -510,6 +517,7 @@ def run(args, *, resume_view=False):
     from rclpy.time import Time
     from sensor_msgs.msg import Image
     from std_msgs.msg import String
+    from std_srvs.srv import Trigger
     from tf2_ros import TransformException
 
     sys.path[:0] = [str(ROOT / "ros2_ws/src/rebot_stereo_grasp"), str(ROOT / "tools/hggd")]
@@ -574,6 +582,8 @@ def run(args, *, resume_view=False):
             self.create_subscription(JointMotorState, self.arm_namespace + "/gripper/state",
                                      self._gripper_state, qos_profile_sensor_data)
             self.create_subscription(Image, "/rebot_hardware/stereo/depth", self._fused, stereo_qos)
+            self.depth_request = (self.create_client(Trigger, "/rebot_hardware/stereo/request_depth")
+                                  if args.rs_handheld_follow else None)
             self.phase_pub = self.create_publisher(String, "/rebot_hardware/servo/status", 10)
             self.motion_pub = self.create_publisher(PoseArray, "/rebot_hardware/servo/direction", 10)
             self.seg_pub = self.create_publisher(Image, "/rebot_hardware/servo/fastsam", qos_profile_sensor_data)
@@ -617,7 +627,7 @@ def run(args, *, resume_view=False):
                         self.images[key] = header
                     self.last_frame_stamp = newest
                     self.pending_frames = {key: value for key, value in self.pending_frames.items() if key > newest}
-                elif len(self.pending_frames) > 12:
+                elif len(self.pending_frames) > 32:
                     self.pending_frames.pop(min(self.pending_frames))
             except ValueError as exc:
                 self.get_logger().warning(str(exc), throttle_duration_sec=2.0)
@@ -667,7 +677,15 @@ def run(args, *, resume_view=False):
             self.phase_pub.publish(String(data=text))
 
         def wait_frames(self, after=None):
-            deadline = time.monotonic() + 10.
+            request = self.depth_request
+            if request is not None and after is None:
+                after = self.get_clock().now()
+            deadline = time.monotonic() + (4.0 if request is not None else 10.0)
+            # The RS handoff consumes asynchronous depth with the original
+            # RGB stamp. Its motion loop separately checks live RGB age.
+            max_age_ns = 800_000_000 if use_handoff_rotation else 450_000_000
+            next_request = 0.0
+            requested = 0
             while time.monotonic() < deadline:
                 if self.K is not None and all(k in self.images for k in ("rgb", "right", "sd", "fused")):
                     stamps = [Time.from_msg(h.stamp).nanoseconds for h in self.images.values()]
@@ -675,16 +693,26 @@ def run(args, *, resume_view=False):
                     same_size = (self.rgb.shape == self.right.shape and
                                  self.rgb.shape[:2] == self.sd.shape == self.fused.shape)
                     if (same_size and min(stamps) > 0 and max(stamps) - min(stamps) <= 50_000_000
-                            and 0 <= now - min(stamps) <= 450_000_000
+                            and 0 <= now - min(stamps) <= max_age_ns
                             and (after is None or min(stamps) > after.nanoseconds)):
+                        if request is not None:
+                            self.phase(f"RS on-demand depth: synchronized frame age "
+                                       f"{(now - min(stamps)) / 1e6:.0f} ms, {requested} requests")
                         return
-                self.spin(0.05)
+                if request is not None:
+                    check_joint3_temperature()
+                    if time.monotonic() >= next_request and request.service_is_ready():
+                        request.call_async(Trigger.Request())
+                        requested += 1
+                        next_request = time.monotonic() + 1.0
+                rclpy.spin_once(self, timeout_sec=0.02)
             latest = max(self.pending_frames.values(), key=len, default={})
             age = (self.get_clock().now().nanoseconds - self.last_frame_stamp) / 1e9
             shapes = {name: getattr(self, name).shape for name in self.images}
             state = (f"last complete frame age {age:.2f}s, intrinsics={self.K is not None}, frames={shapes}"
                      if self.last_frame_stamp else f"received {sorted(latest)}")
-            raise RuntimeError(f"no fresh synchronized left/right/stereo frames ({state})")
+            raise RuntimeError(f"no fresh synchronized left/right/stereo frames "
+                               f"({state}, depth requests={requested})")
 
         def guard(self, pose=None):
             if is_rs:
@@ -1049,7 +1077,7 @@ def run(args, *, resume_view=False):
         nearby = (abs(image_x - u) < 2 * w) & (abs(image_y - v) < 2 * h)
         iy, ix = np.nonzero(outside & nearby & (frame.stereo >= servo.min_stereo_depth)
                             & (frame.stereo < 1.0))
-        if len(ix) < 100:
+        if len(ix) < 100 and (args.rs_support_guard_save is None or args.rs_support_height_mm is not None):
             raise RuntimeError("insufficient stereo coverage around the target to estimate the table")
         depth = frame.stereo[iy, ix]
         camera_points = np.column_stack(((ix - cx) * depth / fx, (iy - cy) * depth / fy, depth))
@@ -1251,8 +1279,27 @@ def run(args, *, resume_view=False):
                             index, ys, xs, coverage, occupancy = select_rs_body(
                                 masks, roi, depth_image, args.rs_handoff_depth_m, servo.min_stereo_depth)
                         except RuntimeError as exc:
-                            failure = str(exc)
-                            continue
+                            if jaw_mask is None or not servo.has_fused:
+                                failure = str(exc)
+                                continue
+                            raw_visible = depth_image >= servo.min_stereo_depth
+                            filled = np.where(raw_visible, depth_image, servo.fused)
+                            filled[jaw_mask] = np.nan
+                            try:
+                                index, ys, xs, coverage, occupancy = select_rs_body(
+                                    masks, roi, filled, args.rs_handoff_depth_m, servo.min_stereo_depth)
+                            except RuntimeError as fused_error:
+                                failure = str(fused_error)
+                                continue
+                            measured = raw_visible & masks[index]
+                            layer_depth = float(np.median(filled[ys, xs]))
+                            anchors = measured & (abs(depth_image - layer_depth) <= 0.025)
+                            if np.count_nonzero(anchors) < 20:
+                                failure = "Fused target face lacks raw stereo depth anchors"
+                                continue
+                            servo.phase(f"RS terminal body: fused recovered the face with "
+                                        f"{np.count_nonzero(anchors)} agreeing raw stereo pixels")
+                            depth_image = filled
                         mask = masks[index]
                         valid = depth_image[ys, xs]
                         servo.phase(f"RS terminal body: bbox coverage {coverage:.0%}, "
@@ -1307,43 +1354,27 @@ def run(args, *, resume_view=False):
                 else:
                     near = (abs(xx - u) < 2 * width) & (abs(yy - v) < 2 * height)
                     outside = (abs(xx - u) > 0.65 * width) | (abs(yy - v) > 0.65 * height)
-                iy, ix = np.nonzero(near & outside & (depth_image >= servo.min_stereo_depth)
-                                    & (depth_image < 0.45))
-                if len(ix) < 100:
-                    raise RuntimeError("insufficient stereo points to check the tabletop")
-                depth = depth_image[iy, ix]
-                points = np.column_stack(((ix - servo.K[0, 2]) * depth / servo.K[0, 0],
-                                          (iy - servo.K[1, 2]) * depth / servo.K[1, 1], depth))
-                points = points[::max(1, len(points) // 2400)]
+                scene_depth = np.where(jaw_mask, np.nan, servo.sd) if jaw_mask is not None else depth_image
                 up = (rotation @ rs_transform[:3, :3])[2, :]
-                rng = np.random.default_rng(3)
-                support = np.zeros(len(points), dtype=bool)
-                for _ in range(120):
-                    a, b, c = points[rng.choice(len(points), 3, replace=False)]
-                    normal = np.cross(b - a, c - a)
-                    length = np.linalg.norm(normal)
-                    if length < 1e-8:
-                        continue
-                    normal /= length
-                    if abs(normal @ up) < 0.85:
-                        continue
-                    inliers = abs((points - a) @ normal) < 0.005
-                    if np.count_nonzero(inliers) > np.count_nonzero(support):
-                        support = inliers
-                if support.sum() < max(100, 0.55 * len(points)):
-                    raise RuntimeError("stereo could not verify a tabletop plane around the selected target")
-                plane_points = points[support]
-                plane_center = plane_points.mean(axis=0)
-                _, _, axes = np.linalg.svd(plane_points - plane_center, full_matrices=False)
-                normal = axes[-1]
-                if normal @ up < 0:
-                    normal = -normal
+                try:
+                    for depth_limit in (0.45, 0.65):
+                        iy, ix = np.nonzero(near & outside & (scene_depth >= servo.min_stereo_depth)
+                                            & (scene_depth < depth_limit))
+                        depth = scene_depth[iy, ix]
+                        points = np.column_stack(((ix - servo.K[0, 2]) * depth / servo.K[0, 0],
+                                                  (iy - servo.K[1, 2]) * depth / servo.K[1, 1], depth))
+                        points = points[::max(1, len(points) // 2400)]
+                        try:
+                            plane_center, normal, plane_points = fit_tabletop_plane(points, up)
+                        except RuntimeError:
+                            if depth_limit == 0.65:
+                                raise
+                            continue
+                        break
+                except RuntimeError as exc:
+                    raise RuntimeError(f"RS tabletop measurement failed: {exc}") from exc
                 residual = abs((plane_points - plane_center) @ normal)
-                # Check the fitted plane around the target and allow for depth noise.
                 span = np.ptp(plane_points, axis=0)
-                if normal @ up < 0.85 or span[0] < 0.06 or span[1] < 0.06:
-                    raise RuntimeError(f"stereo tabletop plane does not span the grasp area: "
-                                       f"span {span[:2] * 1000} mm, vertical agreement {normal @ up:.2f}")
                 current_clearance = float((tip - plane_center) @ normal - np.quantile(residual, 0.95))
                 if args.rs_support_guard_save is None and current_clearance < 0.006:
                     raise RuntimeError("RS relative fingertip clearance below 6 mm")
@@ -1355,15 +1386,15 @@ def run(args, *, resume_view=False):
                 if args.rs_support_guard_save is not None:
                     # Include the ring just outside the target, which may be a raised
                     # stand even if the larger background fits a lower table plane.
-                    object_hull = np.zeros_like(depth_image, dtype=np.uint8)
+                    object_hull = np.zeros_like(scene_depth, dtype=np.uint8)
                     mask_rows, mask_cols = np.nonzero(mask)
                     hull = cv2.convexHull(np.column_stack((mask_cols, mask_rows)).astype(np.int32))
                     cv2.fillConvexPoly(object_hull, hull, 1)
-                    margin = 2 * round(14 * depth_image.shape[1] / 960) + 1
+                    margin = 2 * round(14 * scene_depth.shape[1] / 960) + 1
                     object_edge = cv2.dilate(object_hull, np.ones((margin, margin), np.uint8)).astype(bool)
-                    sy, sx = np.nonzero(near & (depth_image >= servo.min_stereo_depth)
-                                        & (depth_image < 0.45))
-                    local_depth = depth_image[sy, sx]
+                    sy, sx = np.nonzero(near & (scene_depth >= servo.min_stereo_depth)
+                                        & (scene_depth < 0.45))
+                    local_depth = scene_depth[sy, sx]
                     surroundings = np.column_stack(((sx - servo.K[0, 2]) * local_depth / servo.K[0, 0],
                                                     (sy - servo.K[1, 2]) * local_depth / servo.K[1, 1],
                                                     local_depth))
@@ -1377,21 +1408,26 @@ def run(args, *, resume_view=False):
                         try:
                             support_height = raised_support_height(
                                 surroundings[outside_target], plane_center, normal, center,
-                                sy[outside_target], sx[outside_target], depth_image.shape)
+                                sy[outside_target], sx[outside_target], scene_depth.shape)
                         except RaisedSupportUnresolved:
                             support_height = 0.0
                         if known_raised_support:
                             anchor = np.asarray(previous["support_plane_point_base_m"])
                             previous_normal = np.asarray(previous["normal_base"])
                             expected = float((camera_to_base.T @ (anchor - camera_origin) - plane_center) @ normal)
-                            if (not 0.012 <= expected <= 0.25
-                                    or float(previous_normal @ (camera_to_base @ normal)) < 0.995):
+                            same_plane = (0.012 <= expected <= 0.25
+                                          and float(previous_normal @ (camera_to_base @ normal)) >= 0.995)
+                            if not same_plane and not args.rs_measure_clearance_only:
                                 raise RuntimeError("Earlier support plane disagrees with the current tabletop")
-                            if support_height == 0.0:
+                            if not same_plane:
+                                servo.phase("RS prior support plane disagrees; using current support measurement")
+                                if support_height == 0.0:
+                                    fallback_insertion = 0.008
+                            elif support_height == 0.0:
                                 try:
                                     support_height = confirm_raised_support(
                                         surroundings, plane_center, normal, center, sy, sx,
-                                        depth_image.shape, expected)
+                                        scene_depth.shape, expected)
                                 except RuntimeError:
                                     support_height = expected + 0.006
                                     fallback_insertion = 0.008
@@ -1439,7 +1475,24 @@ def run(args, *, resume_view=False):
                     bz = depth_image[by, bx]
                     contact_points = np.column_stack(((bx - servo.K[0, 2]) * bz / servo.K[0, 0],
                                                      (by - servo.K[1, 2]) * bz / servo.K[1, 1], bz))
-                    engagement_height = local_engagement_height(contact_points, plane_center, normal)
+                    try:
+                        engagement_height = local_engagement_height(contact_points, plane_center, normal)
+                    except RuntimeError:
+                        if args.rs_relative_fraction != 1.0:
+                            raise
+                        raw_center = scene_depth[ys, xs]
+                        agrees = ((raw_center >= servo.min_stereo_depth)
+                                  & (abs(raw_center - valid) <= 0.008)
+                                  & (abs(raw_center - z) <= 0.025))
+                        # Planning needs a measured aim height. Full-width
+                        # coverage belongs to contact verification.
+                        engagement_height = central_engagement_height(
+                            object_points[agrees], plane_center, normal)
+                        servo.phase(f"RS terminal aim height from {np.count_nonzero(agrees)} "
+                                    "agreeing raw stereo samples in the target center")
+                    else:
+                        servo.phase(f"RS local two-sided engagement height "
+                                    f"{engagement_height * 1000:.1f} mm above table")
                     object_normal = normal
                     upper_tip_height = float(np.max(tip_heights + tip_uncertainty))
                     grasp_depth = engagement_height - float(np.mean(tip_heights))
@@ -1448,7 +1501,6 @@ def run(args, *, resume_view=False):
                                 f"tip height difference {raw_tip_difference * 1000:.1f} mm before calibration uncertainty")
                     servo.phase(f"RS fingertip height bounds: {np.min(tip_heights - tip_uncertainty) * 1000:.1f} "
                                 f"to {upper_tip_height * 1000:.1f} mm above table")
-                    servo.phase(f"RS local two-sided engagement height {engagement_height * 1000:.1f} mm above table")
                     servo.phase(f"RS support {support_height * 1000:.1f} mm above table, "
                                 f"minimum fingertip clearance {minimum_clearance * 1000:.0f} mm")
                 # Height of the segmented body above the fitted tabletop. The
@@ -1456,7 +1508,7 @@ def run(args, *, resume_view=False):
                 # be placed at the body's mid height for any object size.
                 body_heights = (object_points - plane_center) @ normal
                 object_height = float(np.quantile(body_heights, 0.85))
-                servo.phase(f"RS relative table plane: {int(support.sum())}/{len(points)} inliers, "
+                servo.phase(f"RS relative table plane: {len(plane_points)}/{len(points)} inliers, "
                             f"residual p95 {np.quantile(residual, 0.95) * 1000:.1f} mm, "
                             f"span {np.round(span[:2] * 1000, 1).tolist()} mm, "
                             f"up agreement {normal @ up:.2f}")
@@ -1469,6 +1521,10 @@ def run(args, *, resume_view=False):
                                        "tabletop is outside the graspable range")
                 if args.rs_insert_mm is not None:
                     descent = args.rs_insert_mm / 1000.0
+                elif grasp_depth is not None:
+                    descent = (fallback_insertion if fallback_insertion is not None else
+                               min(max(0.010, 0.5 * (engagement_height - support_height)),
+                                   args.rs_max_descent_mm / 1000.0))
                 else:
                     descent = min(0.5 * object_height, args.rs_max_descent_mm / 1000.0)
                     descent = max(descent, 0.006)
@@ -1485,20 +1541,24 @@ def run(args, *, resume_view=False):
                                 "applied to the aim point")
                 step_camera = delta_camera * args.rs_relative_fraction
                 if grasp_depth is not None and args.rs_relative_fraction == 1.0:
-                    requested_insertion = fallback_insertion
-                    if args.rs_tip_calibration is not None and args.rs_insert_mm is not None:
-                        requested_insertion = args.rs_insert_mm / 1000.0
-                    desired, required, allowed = select_grasp_descent(
-                        current_clearance, grasp_depth, minimum_clearance,
-                        fallback_insertion=requested_insertion)
+                    requested_insertion = descent
+                    if args.rs_measure_clearance_only:
+                        required = (requested_insertion or 0.0) - grasp_depth
+                        desired = max(0.0, required + (0.001 if requested_insertion is not None else 0.0))
+                        servo.phase(f"RS descent from measured target: {desired * 1000:.1f} mm")
+                    else:
+                        desired, required, allowed = select_grasp_descent(
+                            current_clearance, grasp_depth, minimum_clearance,
+                            tracking_margin=0.004,
+                            fallback_insertion=requested_insertion)
                     if desired <= 0.0:
                         raise RuntimeError("No further descent within the verified grasp window")
                     nominal = -float(step_camera @ normal)
                     step_camera -= (desired - nominal) / float(up @ normal) * up
-                    if required > allowed:
+                    if not args.rs_measure_clearance_only and required > allowed:
                         servo.phase(f"RS clearance-limited descent: surface target needs {required * 1000:.1f} mm, "
                                     f"descending up to {allowed * 1000:.1f} mm before rechecking")
-                    else:
+                    elif not args.rs_measure_clearance_only:
                         servo.phase(f"RS verified descent window: {required * 1000:.1f}–{allowed * 1000:.1f} mm; "
                                     f"selected {desired * 1000:.1f} mm")
                 elif args.rs_stop_short_mm:
@@ -1511,7 +1571,8 @@ def run(args, *, resume_view=False):
                     raise RuntimeError(f"RS relative correction {step_mm:.1f} mm exceeds "
                                        f"the {args.rs_max_step_mm:.1f} mm limit")
                 planned_clearance = current_clearance + float(step_camera @ normal)
-                if min(current_clearance, planned_clearance) + 1e-9 < minimum_clearance:
+                if (not args.rs_measure_clearance_only
+                        and min(current_clearance, planned_clearance) + 1e-9 < minimum_clearance):
                     raise RuntimeError(f"Fingertip clearance to table/support would fall to "
                                        f"{min(current_clearance, planned_clearance) * 1000:.1f} mm "
                                        f"with a {minimum_clearance * 1000:.0f} mm minimum")
@@ -1701,12 +1762,14 @@ def run(args, *, resume_view=False):
                 min_view_edge = np.inf
                 reached_220 = False
                 approach_started = time.monotonic()
+                stable_samples = deque()
+                handheld_status_at = 0.0
 
-                def depth_step(disparity_depth, box, right_box):
+                def depth_step(disparity_depth, box, right_box, update_track=None):
                     nonlocal previous, completed, last_features, last_position
                     nonlocal probe, expected_reduction, stalled_steps
                     nonlocal axis_frames, handoff_frames, started_axial, view_progress
-                    nonlocal min_view_edge, reached_220
+                    nonlocal min_view_edge, reached_220, handheld_status_at
                     band_near = args.rs_handoff_near_mm / 1000.0
                     band_far = args.rs_handoff_far_mm / 1000.0
                     x, y, width, height = box
@@ -1772,8 +1835,9 @@ def run(args, *, resume_view=False):
                     target[:3] = np.asarray(state["T"]).reshape(3, 4)
                     shift = np.array([0., 0., -0.010])
                     motion_scaling = servo.motion_scaling
+                    fast_view = False
                     if use_handoff_rotation:
-                        motion_scaling = (0.055, 0.045)
+                        motion_scaling = (0.055, 0.045) if args.rs_handheld_follow else (0.075, 0.060)
                         tip, axis = jaw_axis_optical(servo.K, servo.baseline, servo.rgb.shape)
                         if axis[2] <= 0:
                             raise RuntimeError("RS jaw axis does not point into the stereo workspace")
@@ -1793,6 +1857,38 @@ def run(args, *, resume_view=False):
                                    servo.rgb.shape[0] - y - height, rx, ry,
                                    servo.right.shape[1] - rx - rw, servo.right.shape[0] - ry - rh)
                         min_view_edge = min(min_view_edge, edge)
+                        if args.rs_handheld_follow:
+                            nearest = min(measured, disparity_depth)
+                            if nearest < band_near:
+                                stable_samples.clear()
+                                if time.monotonic() - handheld_status_at >= 1.0:
+                                    servo.phase(f"RS handheld holding position: dense {measured * 1000:.1f} mm, "
+                                                f"box disparity {disparity_depth * 1000:.1f} mm, inside near bound")
+                                    handheld_status_at = time.monotonic()
+                                servo.wait_frames(after=servo.get_clock().now())
+                                return False
+                            if nearest <= band_far:
+                                stamp = servo.last_frame_stamp / 1e9
+                                world = target[:3, :3] @ (rs_transform[:3, :3] @ center
+                                                          + rs_transform[:3, 3]) + target[:3, 3]
+                                stable_samples.append((stamp, world))
+                                while len(stable_samples) > 4 and stamp - stable_samples[1][0] >= 0.7:
+                                    stable_samples.popleft()
+                                positions = np.asarray([sample[1] for sample in stable_samples])
+                                spread = np.linalg.norm(positions - np.median(positions, axis=0), axis=1).max()
+                                duration = stamp - stable_samples[0][0]
+                                if len(stable_samples) >= 4 and duration >= 0.7 and spread <= 0.012:
+                                    servo.phase(f"RS handheld target settled at {nearest * 1000:.1f} mm, "
+                                                f"position variation {spread * 1000:.1f} mm")
+                                    return True
+                                if time.monotonic() - handheld_status_at >= 1.0:
+                                    servo.phase(f"RS handheld waiting in stand-off: {nearest * 1000:.1f} mm, "
+                                                f"{len(stable_samples)} samples over {duration:.2f} s, "
+                                                f"position variation {spread * 1000:.1f} mm")
+                                    handheld_status_at = time.monotonic()
+                                servo.wait_frames(after=servo.get_clock().now())
+                                return False
+                            stable_samples.clear()
                         if not reached_220 and measured <= 0.220:
                             reached_220 = True
                             servo.phase(f"RS 220 mm: {time.monotonic() - approach_started:.1f} s, "
@@ -1818,27 +1914,52 @@ def run(args, *, resume_view=False):
                             view_error = np.linalg.solve(servo.K, [*error_px, 0.]) * disparity_depth
                             view_samples.append(view_error)
                             correction = 0.6 * np.median(view_samples, axis=0) + 0.4 * view_error
-                            far = min(measured, disparity_depth) >= 0.280
-                            ample_view = edge >= 48 and abs(measured - disparity_depth) <= 0.020
-                            if far and ample_view:
-                                motion_scaling = (0.09, 0.075)
-                            max_lateral = 0.020 if far and ample_view else 0.010
+                            nearest_depth = min(measured, disparity_depth)
+                            depth_difference = abs(measured - disparity_depth)
+                            far = nearest_depth >= 0.280
+                            ample_view = edge >= 48 and depth_difference <= 0.020
+                            fast_view = far and ample_view and args.rs_handoff_save is not None
+                            forward_range = nearest_depth - band_far
+                            boost = 0.0
+                            if fast_view:
+                                # Increase travel only where both views have
+                                # room and independent measured depths agree.
+                                boost = min(
+                                    np.clip((forward_range - 0.020) / 0.060, 0., 1.),
+                                    np.clip((edge - 48) / 72, 0., 1.),
+                                    np.clip((0.020 - depth_difference) / 0.012, 0., 1.),
+                                )
+                                motion_scaling = ((0.16 + 0.06 * boost, 0.14 + 0.04 * boost)
+                                                  if args.rs_handheld_follow else
+                                                  (0.20 + 0.07 * boost, 0.16 + 0.05 * boost))
+                            elif far and ample_view:
+                                motion_scaling = (0.09, 0.075) if args.rs_handheld_follow else (0.12, 0.095)
+                            max_lateral = (min(0.036 + 0.009 * boost, edge * disparity_depth / (2 * servo.K[0, 0]))
+                                           if fast_view else (0.020 if far and ample_view else 0.010))
                             correction *= min(0.90, max_lateral / max(np.linalg.norm(correction), 1e-9))
                             # Forward travel stops at the handoff band so the
                             # terminal stage owns the remaining distance.
-                            max_forward = 0.016 if min(measured, disparity_depth) >= 0.220 else 0.008
-                            view_step = min(max_forward, max(0., 0.70 * (min(measured, disparity_depth) - band_far)))
+                            max_forward = 0.035 + 0.015 * boost if fast_view else (
+                                0.016 if nearest_depth >= 0.220 else 0.008)
+                            if fast_view:
+                                forward_range += min(0.008, (band_far - band_near) / 2)
+                            view_step = min(max_forward, max(0., (1.0 if fast_view else 0.70) * forward_range))
                             view_step *= np.clip((edge - 12) / 20, 0., 1.)
                             error = float(np.linalg.norm(error_px))
                             slow_at, stop_at = (30., 85.) if far and ample_view else (18., 42.)
                             view_step *= np.clip((stop_at - error) / (stop_at - slow_at), 0., 1.)
+                            if fast_view and edge >= 120 and forward_range >= 0.070 and depth_difference <= 0.012:
+                                # A large setpoint error can coexist with plenty
+                                # of room in both cameras. Blend limited forward
+                                # travel into the initial lateral correction.
+                                view_step = max(view_step, min(0.020, 0.40 * max_forward))
                             shift_camera = correction + np.array([0., 0., view_step])
                             if np.linalg.norm(shift_camera) > max(max_lateral, max_forward):
                                 shift_camera *= max(max_lateral, max_forward) / np.linalg.norm(shift_camera)
                             if (view_progress is None or view_progress[1] - measured >= 0.008
                                     or view_progress[2] - error >= 10):
                                 view_progress = (completed, measured, error)
-                            elif completed - view_progress[0] >= 18:
+                            elif not args.rs_handheld_follow and completed - view_progress[0] >= 18:
                                 lateral_now = float(np.linalg.norm(lateral)) * 1000.0
                                 if min(measured, disparity_depth) <= band_far:
                                     servo.phase(f"RS IBVS handoff at the band after the view "
@@ -1997,7 +2118,15 @@ def run(args, *, resume_view=False):
                                 and candidate_plan.fraction >= 0.999
                                 and candidate_plan.solution.joint_trajectory.points)
 
+                    planning_started = time.monotonic()
                     plan = plan_coarse(target)
+                    if fast_view and not complete(plan):
+                        shift *= 0.5
+                        target[:3, 3] -= shift
+                        request.max_velocity_scaling_factor = 0.09
+                        request.max_acceleration_scaling_factor = 0.075
+                        servo.phase(f"RS coarse path retry: half step ({np.linalg.norm(shift) * 1000:.1f} mm)")
+                        plan = plan_coarse(target)
                     if use_handoff_rotation:
                         lo, hi = servo.joint_limits[3]
 
@@ -2042,12 +2171,17 @@ def run(args, *, resume_view=False):
                         fraction = 0.0 if plan is None else plan.fraction
                         raise RuntimeError(f"RS coarse Cartesian path incomplete ({fraction:.1%})")
                     path = plan.solution.joint_trajectory
+                    if fast_view:
+                        servo.phase(f"RS coarse planned step {np.linalg.norm(shift) * 1000:.1f} mm, "
+                                    f"velocity/acceleration scales {request.max_velocity_scaling_factor:.3f}/"
+                                    f"{request.max_acceleration_scaling_factor:.3f}")
                     servo.guard_trajectory(path)
                     servo.guard(target)
                     if not np.allclose(state["joints"], servo.q, atol=0.01, rtol=0):
                         raise RuntimeError("RS joint start changed during planning")
                     if not servo.jarm.wait_for_server(timeout_sec=3):
                         raise RuntimeError("RS trajectory action unavailable")
+                    dispatch_started = time.monotonic()
                     future = servo.jarm.send_goal_async(FollowJointTrajectory.Goal(trajectory=path))
                     rclpy.spin_until_future_complete(servo, future, timeout_sec=4)
                     goal = future.result() if future.done() else None
@@ -2055,15 +2189,68 @@ def run(args, *, resume_view=False):
                         raise RuntimeError("RS coarse trajectory acceptance not confirmed")
                     servo.show_direction(target[:3, 3])
                     result = goal.get_result_async()
-                    rclpy.spin_until_future_complete(servo, result, timeout_sec=15)
+                    tracked_updates = 0
+                    endpoint_frame = None
+                    if update_track is None:
+                        rclpy.spin_until_future_complete(servo, result, timeout_sec=15)
+                    else:
+                        endpoint = np.array([path.points[-1].positions[path.joint_names.index(f"joint{i}")]
+                                             for i in range(1, 7)])
+                        deadline = time.monotonic() + 15
+                        last_handheld_measurement = time.monotonic()
+                        try:
+                            while not result.done() and time.monotonic() < deadline:
+                                rclpy.spin_once(servo, timeout_sec=0.02)
+                                if result.done():
+                                    break
+                                check_joint3_temperature()
+                                stamp = servo.rgb_pair[0] if servo.rgb_pair is not None else 0
+                                age = servo.get_clock().now().nanoseconds - stamp
+                                boxes = update_track() if 0 <= age <= 150_000_000 else None
+                                if boxes:
+                                    tracked_updates += 1
+                                    if args.rs_handheld_follow:
+                                        left_track, right_track = boxes
+                                        disparity = (left_track[0] + left_track[2] / 2
+                                                     - right_track[0] - right_track[2] / 2)
+                                        vertical = (left_track[1] + left_track[3] / 2
+                                                    - right_track[1] - right_track[3] / 2)
+                                        if disparity > 2 and abs(vertical) <= 0.35 * min(left_track[3], right_track[3]):
+                                            last_handheld_measurement = time.monotonic()
+                                        if disparity > servo.K[0, 0] * servo.baseline / band_near:
+                                            raise RuntimeError("Handheld target entered the stand-off boundary")
+                                    if np.allclose(servo.q, endpoint, atol=0.008, rtol=0):
+                                        endpoint_frame = stamp
+                                if args.rs_handheld_follow and time.monotonic() - last_handheld_measurement > 0.55:
+                                    raise RuntimeError("Handheld follow lost fresh binocular measurements")
+                        except (Exception, KeyboardInterrupt):
+                            cancel = goal.cancel_goal_async()
+                            rclpy.spin_until_future_complete(servo, cancel, timeout_sec=3)
+                            raise
                     if not result.done():
                         cancel = goal.cancel_goal_async()
                         rclpy.spin_until_future_complete(servo, cancel, timeout_sec=3)
                         raise RuntimeError("RS coarse trajectory timed out")
                     if result.result().status != 4 or result.result().result.error_code != 0:
                         raise RuntimeError("RS coarse trajectory failed")
+                    execution_finished = time.monotonic()
                     completed += 1
-                    servo.wait_frames(after=servo.get_clock().now())
+                    age = servo.get_clock().now().nanoseconds - servo.last_frame_stamp
+                    reuse_frame = (endpoint_frame is not None and endpoint_frame == servo.last_frame_stamp
+                                   and 0 <= age <= 150_000_000
+                                   and np.allclose(servo.q, endpoint, atol=0.008, rtol=0))
+                    if not reuse_frame:
+                        servo.wait_frames(after=servo.get_clock().now())
+                    if update_track is not None:
+                        servo.phase(f"RS coarse stereo in motion: {tracked_updates} updates, "
+                                    f"endpoint frame {'reused' if reuse_frame else 'refreshed'}")
+                        duration = path.points[-1].time_from_start
+                        planned = duration.sec + duration.nanosec * 1e-9
+                        servo.phase(f"RS coarse segment {completed}: plan/check "
+                                    f"{dispatch_started - planning_started:.2f} s, "
+                                    f"trajectory {execution_finished - dispatch_started:.2f} s "
+                                    f"(planned {planned:.2f} s), "
+                                    f"frame wait {time.monotonic() - execution_finished:.2f} s")
                     return False
 
                 if ibvs:
@@ -2073,16 +2260,22 @@ def run(args, *, resume_view=False):
                 else:
                     left_box, right_box = seed()
                     left_image, right_image = servo.rgb, servo.right
-                if not servo.approach_dist(left_box, max_iter=100 if use_handoff_rotation else
-                                           (60 if ibvs else args.rs_coarse_steps + 1),
+                iteration_limit = 100 if use_handoff_rotation else (60 if ibvs else args.rs_coarse_steps + 1)
+                if args.rs_handheld_follow:
+                    iteration_limit = None
+                if not servo.approach_dist(left_box, max_iter=iteration_limit,
                                            right_bbox=right_box, hold=0,
                                            init_frame=left_image, init_right_frame=right_image,
-                                           verify_target=verify, depth_step=depth_step):
+                                           verify_target=verify, depth_step=depth_step,
+                                           track_in_motion=use_handoff_rotation and args.rs_handoff_save is not None):
                     if use_handoff_rotation:
                         servo.phase(f"RS approach ended after {time.monotonic() - approach_started:.1f} s, "
                                     f"{completed} trajectories, min edge {min_view_edge:.0f} px")
                     raise RuntimeError("RS coarse approach did not complete")
                 if ibvs:
+                    if use_handoff_rotation:
+                        servo.phase(f"RS coarse approach completed in {time.monotonic() - approach_started:.1f} s, "
+                                    f"{completed} trajectories, min edge {min_view_edge:.0f} px")
                     servo.phase("RS IBVS handoff complete" if args.rs_handoff else "RS IBVS centered at 200 mm")
                     if args.rs_handoff_save is not None:
                         if servo.last_track_box is None:

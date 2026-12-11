@@ -4,6 +4,43 @@ import cv2
 import numpy as np
 
 
+def fit_tabletop_plane(points, up):
+    """Fit and rank spatially supported, upward-facing raw stereo planes."""
+    minimum = max(100, 0.55 * len(points))
+    if len(points) < minimum:
+        raise RuntimeError("Insufficient stereo points to check the tabletop")
+    rng = np.random.default_rng(3)
+    best = None
+    best_count = 0
+    candidates = [(points.mean(axis=0), up)]
+    for indices in (rng.choice(len(points), 3, replace=False) for _ in range(120)):
+        a, b, c = points[indices]
+        normal = np.cross(b - a, c - a)
+        length = np.linalg.norm(normal)
+        if length > 1e-8 and abs(normal @ up) >= 0.85 * length:
+            candidates.append((a, normal / length))
+    for anchor, normal in candidates:
+        inliers = abs((points - anchor) @ normal) < 0.005
+        if inliers.sum() < max(100, minimum * 0.85):
+            continue
+        patch = points[inliers]
+        center = patch.mean(axis=0)
+        _, _, axes = np.linalg.svd(patch - center, full_matrices=False)
+        normal = axes[-1]
+        if normal @ up < 0:
+            normal = -normal
+        if normal @ up < 0.85:
+            continue
+        patch = points[abs((points - center) @ normal) < 0.005]
+        count = len(patch)
+        if count >= minimum and count > best_count and np.ptp(patch, axis=0)[:2].min() >= 0.06:
+            best = center, normal, patch
+            best_count = count
+    if best is None:
+        raise RuntimeError("Stereo could not verify a tabletop plane with adequate coverage and orientation")
+    return best
+
+
 class RaisedSupportUnresolved(RuntimeError):
     """Local depth exists but cannot establish a raised support top."""
 
@@ -59,7 +96,8 @@ def confirm_raised_support(points, plane_center, normal, target, rows, cols, sha
     _, counts = np.unique(tiles, axis=0, return_counts=True)
     if interior.sum() < 50 or np.count_nonzero(counts >= 4) < 3:
         raise RuntimeError("Fresh stereo cannot confirm the earlier support plane")
-    return max(expected, float(np.quantile(heights[interior], 0.95))) + 0.004
+    # Keep the same-run anchor when the close view merges the platform and target.
+    return expected
 
 
 def local_engagement_height(points, plane_center, normal):
@@ -77,6 +115,17 @@ def local_engagement_height(points, plane_center, normal):
     # Use the lower supported side to avoid certifying contact on a high
     # corner, a peak on a curved object, or a small depth outlier.
     return min(float(np.quantile(side, 0.75)) for side in sides)
+
+
+def central_engagement_height(points, plane_center, normal):
+    """Measure an aim height from a coherent raw-stereo patch of the target."""
+    if len(points) < 50 or not np.isfinite(points).all():
+        raise RuntimeError("Insufficient raw stereo samples in the target center")
+    heights = (points - plane_center) @ normal
+    low, median, high = np.quantile(heights, [0.15, 0.50, 0.85])
+    if high - low > 0.020:
+        raise RuntimeError("The target center contains inconsistent stereo surface heights")
+    return float(median)
 
 
 def grasp_descent_window(clearance, engagement, minimum_clearance, *, tracking_margin=0.0):
@@ -107,13 +156,18 @@ def clearance_at(guard, position):
     return float(guard["clearance_m"]) + float((np.asarray(position) - origin) @ normal)
 
 
-def require_clearance(guard, position, displacement):
+def path_clearance(guard, position, displacement):
     normal = np.asarray(guard["normal_base"], dtype=float)
     clearance = clearance_at(guard, position)
     end = clearance + float(np.asarray(displacement) @ normal)
-    if not np.isfinite([clearance, end]).all() or min(clearance, end) + 1e-9 < float(guard["minimum_m"]):
-        raise RuntimeError(f"Fingertip clearance to table/support would fall to {min(clearance, end) * 1000:.1f} mm")
-    return min(clearance, end)
+    return float(np.minimum(clearance, end))
+
+
+def require_clearance(guard, position, displacement):
+    minimum = path_clearance(guard, position, displacement)
+    if not np.isfinite(minimum) or minimum + 1e-9 < float(guard["minimum_m"]):
+        raise RuntimeError(f"Fingertip clearance to table/support would fall to {minimum * 1000:.1f} mm")
+    return minimum
 
 
 def measured_tip_insertion(points, tips, uncertainty, support_normal):

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import cv2
 import numpy as np
@@ -22,12 +23,12 @@ sys.path.insert(0, str(ORANGE_DIR))
 sys.path.insert(0, str(GRASP_SERVO_DIR))
 
 from rs_pick_cycle import OBSERVATION, HAND_EYE, TIP_MM
-from segmented_cycle import MIN_OPEN_TARGET, OPEN_TARGET, POSITION_TOLERANCE
+from segmented_cycle import DEFAULT_HOLD_TORQUE_NM, MIN_OPEN_TARGET, OPEN_TARGET, POSITION_TOLERANCE
 from prepare_target import TargetPrep, image_array, synced_frames
 from rs_jaw_axis import axis_point_at_depth, jaw_axis_optical, open_jaw_depth_mask, project_axis_point
 from stereo_alignment import matched_target_points, measure_fingertips, silhouette_depth_pairs
 from terminal_tracking import TerminalTrack
-from rs_support_clearance import clearance_at, measured_descent, measured_tip_insertion, require_clearance
+from rs_support_clearance import clearance_at, measured_descent, measured_tip_insertion, path_clearance
 from rs_tip_calibration import load_calibrated_tips
 
 
@@ -131,11 +132,28 @@ def target_signature(image, model, reference, *, candidates_only=False):
     return ranked if candidates_only else ranked[0]
 
 
-def lift_target_measurement(left, right, model, reference, intrinsics, baseline):
-    center, area, instance, _, mask = target_signature(left, model, reference)
-    _, _, depth, _ = matched_target_points(
-        left, right, mask, intrinsics[0, 0], baseline)
-    return center, area, instance, depth
+def lift_target_measurement(left, right, model, reference, intrinsics, baseline, *,
+                            left_anchor, right_anchor, anchor_area, anchor_depth):
+    candidates = target_signature(left, model, reference, candidates_only=True)
+    radius = max(22.0, 0.45 * np.sqrt(anchor_area))
+    right_region = np.zeros(right.shape[:2], dtype=np.uint8)
+    cv2.circle(right_region, tuple(np.rint(right_anchor).astype(int)), int(np.ceil(2 * radius)), 1, -1)
+    right_region = right_region.astype(bool)
+    candidates = sorted(candidates, key=lambda candidate: np.linalg.norm(candidate[0] - left_anchor))
+    for center, area, instance, _, mask in candidates:
+        if np.linalg.norm(center - left_anchor) > radius:
+            break
+        if not 0.45 <= area / anchor_area <= 2.2:
+            continue
+        try:
+            _, right_center, depth, _ = matched_target_points(
+                left, right, mask, intrinsics[0, 0], baseline,
+                depth_hint=anchor_depth, right_feature_mask=right_region)
+        except RuntimeError:
+            continue
+        if np.linalg.norm(right_center - right_anchor) <= radius:
+            return center, right_center, area, instance, depth
+    raise RuntimeError("Stereo could not verify the selected target at its expected position between the jaws")
 
 
 def save_alignment(path, image, center, axis_projection):
@@ -235,43 +253,132 @@ def replenish_track(track, left, right, intrinsics, baseline, reference):
     return len(added)
 
 
-def reanchor_stereo_track(cycle, track, model, label):
+def reanchor_stereo_track(cycle, track, model, label, reference, *, prefer_fused=False):
     left, right, depth_map, stereo_depth = synced_frames(cycle, require_stereo_depth=True)
     intrinsics, baseline = stereo_calibration(cycle, left.shape)
     pose = camera_pose(cycle)
-    warp, right_warp = track.view_warps(intrinsics, track.camera_pose, pose)
+    warp, _ = track.view_warps(intrinsics, track.camera_pose, pose)
     projected = cv2.warpPerspective(projected_target_mask(track, left.shape).astype(np.uint8),
                                     warp, left.shape[1::-1], flags=cv2.INTER_NEAREST).astype(bool)
+    point = np.linalg.solve(intrinsics, [*track.centers[0], 1.0]) * track.depth
+    predicted = (np.linalg.solve(pose, track.camera_pose) @ [*point, 1.0])[:3]
+    anticipated = float(predicted[2])
+    if not np.isfinite(predicted).all() or anticipated <= 0:
+        raise RuntimeError("Predicted target is outside usable stereo geometry")
+    expected_center = project_axis_point(predicted, intrinsics)
     masks = segment_masks(left, model)
-    def overlap(mask):
-        return np.count_nonzero(mask & projected) / max(1, np.count_nonzero(mask | projected))
+
+    def overlap(candidate):
+        return np.count_nonzero(candidate & projected) / max(1, np.count_nonzero(candidate | projected))
+
+    def report(source, center, depth):
+        shift = np.asarray(center) - expected_center
+        print(f"{label}: {source} depth measured {depth * 1000:.1f} mm, "
+              f"predicted {anticipated * 1000:.1f} mm, delta {(depth - anticipated) * 1000:+.1f} mm; "
+              f"center delta [{shift[0]:+.1f}, {shift[1]:+.1f}] px "
+              f"(distance {np.linalg.norm(shift):.1f} px)", flush=True)
+        return float(np.linalg.norm(shift))
 
     mask = max(masks, key=overlap)
-    if overlap(mask) < 0.45:
-        raise RuntimeError("Current silhouette disagrees with the last tracked target")
-    minimum = 0.177
-    try:
-        lp, rp, depth, pairs = seed_from_dense_silhouettes(
-            left, right, model, mask, stereo_depth, intrinsics, baseline, minimum=minimum)
-    except RuntimeError as exc:
-        print(f"{label}: silhouette seed unavailable ({exc}); trying measured stereo support", flush=True)
-        lp, rp, depth, pairs = seed_from_stereo_support(
-            left, right, mask, depth_map, stereo_depth, intrinsics, baseline, minimum=minimum)
-    centers = [cv2.perspectiveTransform(point.reshape(1, 1, 2), homography)[0, 0]
-               for point, homography in zip(track.centers, (warp, right_warp))]
-    disparity = float(centers[0][0] - centers[1][0])
-    if disparity <= 0:
-        raise RuntimeError("Predicted target is outside usable stereo geometry")
-    anticipated = intrinsics[0, 0] * baseline / disparity
-    if abs(depth - anticipated) > 0.035 or np.linalg.norm(lp - centers[0]) > 24:
-        raise RuntimeError("Reobserved target position differs from the tracked target")
+    pairs = None
+    if not prefer_fused and overlap(mask) >= 0.45:
+        try:
+            lp, rp, depth, pairs = seed_from_dense_silhouettes(
+                left, right, model, mask, stereo_depth, intrinsics, baseline)
+        except RuntimeError:
+            try:
+                lp, rp, depth, pairs = seed_from_stereo_support(
+                    left, right, mask, depth_map, stereo_depth, intrinsics, baseline, minimum=0.177)
+            except RuntimeError as exc:
+                print(f"{label}: stereo reanchor unavailable ({exc})", flush=True)
+        if pairs is not None:
+            center_error = report("Stereo candidate", lp, depth)
+            if abs(depth - anticipated) > 0.035 or center_error > 24:
+                pairs = None
+    if pairs is None:
+        # A different visible face can move the measured center away from
+        # the projected one. Recheck appearance and raw stereo support
+        # across a larger search area before replacing the old anchor.
+        try:
+            lp, rp, depth, mask, pixels, _ = localize_fused_face(
+                left, depth_map, stereo_depth, masks, intrinsics, baseline, reference,
+                projected, anticipated, search_radius_px=64)
+        except RuntimeError:
+            print(f"{label}: fused reanchor found no verified candidate; "
+                  f"predicted depth {anticipated * 1000:.1f} mm, "
+                  f"predicted center [{expected_center[0]:.1f}, {expected_center[1]:.1f}] px",
+                  flush=True)
+            raise
+        report("Validated fused face", lp, depth)
+        anchors = (mask & (stereo_depth >= 0.150) & (abs(stereo_depth - depth) <= 0.025))
+        pairs = np.empty((0, 2, 2), dtype=np.float32)
+        try:
+            measured, _, _ = silhouette_depth_pairs(
+                anchors, ~open_jaw_depth_mask(right.shape, right=True), stereo_depth,
+                intrinsics[0, 0], baseline, minimum=0.150)
+            pairs = silhouette_track_points(left, anchors, measured)
+        except RuntimeError:
+            pass
+        print(f"{label}: reanchored the visible fused face using {pixels} depth pixels and "
+              f"{len(pairs)} tracked stereo points", flush=True)
+    else:
+        print(f"{label}: stereo reanchored with {len(pairs)} points", flush=True)
     track.frames = track.gray_pair(left, right)
     track.pairs = pairs.astype(np.float32)
     track.centers = np.array([lp, rp])
-    track.depth = depth
+    track.seed_center = lp.copy()
+    track.seed_mask = mask.astype(np.uint8)
+    track.seed_depth = track.depth = depth
+    track.seed_bbox_size = np.array(cv2.boundingRect(track.seed_mask)[2:])
     track.camera_pose = pose
-    print(f"{label}: stereo reanchored: {len(pairs)} points, depth {depth * 1000:.1f} mm", flush=True)
-    return left, right, None, intrinsics, baseline, lp, rp, depth, len(pairs)
+    return left, right, mask, intrinsics, baseline, lp, rp, depth, len(pairs)
+
+
+def localize_fused_face(left, fused, stereo, masks, intrinsics, baseline, reference, projected, hint,
+                        *, search_radius_px=32):
+    radius = max(1, round(search_radius_px * left.shape[1] / 960))
+    width = 2 * radius + 1
+    search = cv2.dilate(projected.astype(np.uint8), np.ones((width, width), np.uint8)).astype(bool)
+    usable = search & ~open_jaw_depth_mask(left.shape) & np.isfinite(fused) & (fused >= 0.150)
+    if hint is not None:
+        usable &= abs(fused - hint) <= 0.070
+    candidates = []
+    appearance_pixels = target_color_pixels(left, reference)
+    predicted_area = np.count_nonzero(projected)
+    for mask in masks:
+        if appearance_pixels is not None:
+            # A segmentation can merge a visible face with the tabletop.
+            # Use the target-colored part as the new anchor in that case.
+            mask = mask & appearance_pixels
+        elif mask.sum() > 2.2 * predicted_area:
+            continue
+        region = mask & usable
+        if region.sum() < 150 or region.sum() < 0.25 * mask.sum():
+            continue
+        similarity = np.minimum(appearance_histogram(left, region), reference).sum()
+        if similarity < 0.40:
+            continue
+        raw_region = region & (stereo >= 0.150)
+        if np.count_nonzero(raw_region) < 20:
+            continue
+        # Seed layers with measured stereo ranges. The median of the entire
+        # fused face can land on a different surface after wrist rotation.
+        for anchor_depth in np.quantile(stereo[raw_region], [0.20, 0.50, 0.80]):
+            layer = region & (abs(fused - anchor_depth) <= 0.025)
+            anchored = raw_region & layer & (abs(stereo - anchor_depth) <= 0.025)
+            pixels = np.count_nonzero(layer)
+            raw_pixels = np.count_nonzero(anchored)
+            if pixels >= 150 and raw_pixels >= 20:
+                depth = float(np.median(fused[layer]))
+                score = similarity * np.sqrt(pixels * raw_pixels)
+                candidates.append((score, mask, layer, depth))
+    if not candidates:
+        raise RuntimeError("No visible fused face matches the target and its raw stereo anchors")
+    _, mask, layer, depth = max(candidates, key=lambda sample: sample[0])
+    y, x = np.nonzero(layer)
+    lp = np.array([np.median(x), np.median(y)])
+    rp = lp - [intrinsics[0, 0] * baseline / depth, 0.]
+    return lp, rp, depth, mask, len(x), int(np.count_nonzero(layer & (stereo < 0.150)))
 
 
 def measure_standoff(cycle, model, reference, output, tracked=None):
@@ -295,14 +402,14 @@ def measure_standoff(cycle, model, reference, output, tracked=None):
                 cv2.imwrite(str(output / "standoff_right.jpg"), right)
         for _ in range(3):
             try:
-                return reanchor_stereo_track(cycle, track, model, "Stand-off")
+                return reanchor_stereo_track(cycle, track, model, "Stand-off", reference)
             except RuntimeError as exc:
                 reanchor_reason = str(exc)
         raise StandoffMatchError(
             f"Geometric stand-off tracking failed: {reason}; stereo reanchor failed: {reanchor_reason}")
 
     for _ in range(3):
-        left, right, depth_map, _ = synced_frames(cycle)
+        left, right, depth_map, raw = synced_frames(cycle, require_stereo_depth=True)
         cv2.imwrite(str(output / "standoff_left.jpg"), left)
         cv2.imwrite(str(output / "standoff_right.jpg"), right)
         intrinsics, baseline = stereo_calibration(cycle, left.shape)
@@ -323,7 +430,13 @@ def measure_standoff(cycle, model, reference, output, tracked=None):
                     left, right, mask, intrinsics, baseline, reference, depth_hint=hint)
             except RuntimeError as exc:
                 reason = str(exc)
-                continue
+                try:
+                    lpoint, rpoint, depth, mask, count, _ = localize_fused_face(
+                        left, depth_map, raw, segment_masks(left, model), intrinsics, baseline,
+                        reference, mask, hint)
+                except RuntimeError as fused_error:
+                    reason = f"{exc}; {fused_error}"
+                    continue
             break
         else:
             continue
@@ -352,7 +465,10 @@ def execute_standoff_steps(cycle, model, reference, output, motion, guard, track
     if (not np.isfinite([delta, target]).all() or distance < 0.001
             or np.linalg.norm(start + delta - target) > 0.006):
         raise RuntimeError("Stand-off preview expired or is outside its motion bounds")
-    steps = int(np.ceil(distance / 0.011))
+    end_clearance = path_clearance(guard, start, target - start)
+    step_limit = 0.028 if end_clearance >= 0.065 else 0.012
+    steps = int(np.ceil(distance / (step_limit - 0.001)))
+    track = tracked[0]
     for index in range(steps):
         cycle.sync()
         pose = cycle.end_pose().translation
@@ -360,38 +476,50 @@ def execute_standoff_steps(cycle, model, reference, output, motion, guard, track
         waypoint = start + (target - start) * ((index + 1) / steps)
         move = waypoint - position
         length = float(np.linalg.norm(move))
-        if length > 0.012:
+        if length > step_limit:
             # Retain the checked path direction when the preceding short
             # trajectory undershot its waypoint.
-            move *= 0.012 / length
+            move *= step_limit / length
+        observation = None
         if length >= 0.001:
-            clearance = require_clearance(guard, position, move)
-            cycle.move_terminal_step(move, clearance=clearance)
+            clearance = path_clearance(guard, position, move)
+            feedback = MovingStereoFeedback(cycle, track, reference)
+            cycle.move_terminal_step(move, max_distance=step_limit, clearance=clearance,
+                                     on_feedback=feedback)
+            observation = feedback.at_endpoint()
         cycle.sync()
-        left, right, _, _, _, _, _, depth, inliers = measure_standoff(
-            cycle, model, reference, output, tracked)
+        if observation is None:
+            left, right, _, _, _, _, _, depth, inliers = measure_standoff(
+                cycle, model, reference, output, tracked)
+        else:
+            left, right, _, _, _, _, _, depth, inliers = observation
+            print("Pre-approach: reused measured stereo from motion", flush=True)
         print(f"Pre-approach {index + 1}/{steps}: {inliers} tracked stereo pairs, "
               f"depth {depth * 1000:.1f} mm", flush=True)
         cv2.imwrite(str(output / f"pre_approach_{index + 1:02d}_left.jpg"), left)
         cv2.imwrite(str(output / f"pre_approach_{index + 1:02d}_right.jpg"), right)
 
 
-def align_at_standoff(cycle, model, reference, output, guard, *, max_step=0.006, tracked=None):
+def align_at_standoff(cycle, model, reference, output, guard, *, tracked=None):
     retreat_progress = CorrectionProgress()
     retreating = False
     unmatched_lifts = 0
+    moving_observation = None
     for step in count():
         try:
-            measurements = [measure_standoff(cycle, model, reference, output, tracked)]
+            if moving_observation is not None and abs(standoff_error(moving_observation)) > 14.0:
+                measurements = [moving_observation]
+                print("Stand-off correction: reused measured stereo from motion", flush=True)
+            else:
+                measurements = [measure_standoff(cycle, model, reference, output, tracked)]
+            moving_observation = None
             if abs(standoff_error(measurements[0])) <= 14.0:
                 measurements.extend(measure_standoff(cycle, model, reference, output, tracked) for _ in range(2))
         except StandoffMatchError:
             if unmatched_lifts >= 2:
                 raise
             cycle.sync()
-            pose = cycle.end_pose().translation
             retreat = [0.0, 0.0, 0.012]
-            require_clearance(guard, [pose.x, pose.y, pose.z], retreat)
             print("Stand-off recovery: lift 12 mm to reobserve the occluded target", flush=True)
             cycle.move_terminal_step(retreat)
             unmatched_lifts += 1
@@ -412,7 +540,6 @@ def align_at_standoff(cycle, model, reference, output, guard, *, max_step=0.006,
             retreating = True
             retreat_progress.observe(0.200 - depth)
             retreat = [0.0, 0.0, 0.012]
-            require_clearance(guard, position, retreat)
             print(f"Stand-off recovery: lift 12 mm from measured depth {depth * 1000:.1f} mm", flush=True)
             cycle.move_terminal_step(retreat)
             continue
@@ -420,7 +547,7 @@ def align_at_standoff(cycle, model, reference, output, guard, *, max_step=0.006,
             retreating = False
             retreat_progress = CorrectionProgress()
         if error <= 14.0:
-            clearance = require_clearance(guard, position, [0.0, 0.0, 0.0])
+            clearance = path_clearance(guard, position, [0.0, 0.0, 0.0])
             print(f"Aligned stand-off clearance: {clearance * 1000:.1f} mm", flush=True)
             if tracked is not None:
                 track = tracked[0]
@@ -435,12 +562,21 @@ def align_at_standoff(cycle, model, reference, output, guard, *, max_step=0.006,
         desired_x = axis_point_at_depth(tip, axis, depth)[0]
         measured_x = depth * (lpoint[0] - intrinsics[0, 2]) / intrinsics[0, 0]
         horizontal = camera_horizontal(cycle)
+        clearance = path_clearance(guard, position, [0.0, 0.0, 0.0])
+        edge = min(lpoint[0], rpoint[0], left.shape[1] - max(lpoint[0], rpoint[0]))
+        fast_correction = (tracked is not None and depth >= 0.220 and clearance >= 0.065
+                           and edge >= 80 and inliers >= 12 and left_error * right_error > 0)
+        max_step = 0.018 if fast_correction else 0.006
         amount = float(np.clip(0.65 * (measured_x - desired_x), -max_step, max_step))
         shift = horizontal * amount
-        clearance = require_clearance(guard, position, [*shift, 0.0])
+        clearance = path_clearance(guard, position, [*shift, 0.0])
         print(f"Horizontal step {amount * 1000:+.1f} mm; estimated clearance {clearance * 1000:.1f} mm",
               flush=True)
-        cycle.nudge_horizontal(shift, clearance=clearance)
+        feedback = MovingStereoFeedback(cycle, tracked[0], reference) if tracked is not None else None
+        cycle.move_terminal_step([*shift, 0.0], max_distance=max_step, clearance=clearance,
+                                 on_feedback=feedback)
+        if feedback is not None:
+            moving_observation = feedback.at_endpoint()
 
 
 
@@ -589,10 +725,15 @@ class TerminalTrackingError(RuntimeError):
     pass
 
 
-def observe_fused_target(cycle, model, reference, tracked):
+def observe_fused_target(cycle, model, reference, tracked, *, frame_output=None):
     left, right, fused, stereo = synced_frames(cycle, require_stereo_depth=True)
+    if frame_output is not None:
+        for eye, frame in (("left", left), ("right", right)):
+            cv2.imwrite(str(frame_output.with_name(f"{frame_output.name}_{eye}.jpg")), frame)
     intrinsics, baseline = stereo_calibration(cycle, left.shape)
     pose = camera_pose(cycle)
+    jaw_mask = open_jaw_depth_mask(left.shape)
+    visible_face = None
     if tracked is None:
         _, _, _, _, mask = target_signature(left, model, reference)
     else:
@@ -600,29 +741,140 @@ def observe_fused_target(cycle, model, reference, tracked):
         warp, _ = track.view_warps(intrinsics, track.camera_pose, pose)
         projected = cv2.warpPerspective(projected_target_mask(track, left.shape).astype(np.uint8),
                                         warp, left.shape[1::-1], flags=cv2.INTER_NEAREST).astype(bool)
+        if frame_output is not None:
+            _, right_warp = track.view_warps(intrinsics, track.camera_pose, pose)
+            disparity = track.focal_baseline / track.depth
+            shift = np.array([[1., 0., -disparity], [0., 1., 0.], [0., 0., 1.]])
+            projected_right = cv2.warpPerspective(projected_target_mask(track, left.shape).astype(np.uint8),
+                                                  right_warp @ shift, right.shape[1::-1],
+                                                  flags=cv2.INTER_NEAREST).astype(bool)
+            for eye, silhouette, jaws, divider in (
+                    ("left", projected, jaw_mask, 0.62),
+                    ("right", projected_right, open_jaw_depth_mask(right.shape, right=True), 0.40)):
+                split = round(divider * jaws.shape[1])
+                covered = silhouette & jaws
+                print(f"{frame_output.name}: {eye} eye overlaps jaw masks by "
+                      f"{covered[:, :split].sum()}/{covered[:, split:].sum()} px (left/right jaws)", flush=True)
 
         def overlap(mask):
             return np.count_nonzero(projected & mask) / max(1, np.count_nonzero(projected | mask))
 
-        mask = max(segment_masks(left, model), key=overlap)
-        if overlap(mask) < 0.45:
-            raise RuntimeError("Current left silhouette disagrees with the tracked target")
+        masks = segment_masks(left, model)
+        mask = max(masks, key=overlap)
+        point = np.linalg.solve(intrinsics, [*track.centers[0], 1.0]) * track.depth
+        expected_depth = (np.linalg.solve(pose, track.camera_pose) @ [*point, 1.0])[2]
+        if track.depth <= 0.215:
+            visible_prediction = projected & ~jaw_mask
+            depth_band = (visible_prediction & np.isfinite(fused) & (fused >= 0.150)
+                          & (abs(fused - expected_depth) <= 0.035))
+            face_candidates = [segment & depth_band for segment in masks
+                               if np.count_nonzero(segment & visible_prediction) >= 0.55 * segment.sum()]
+            visible_face = max(face_candidates, key=np.count_nonzero, default=None)
+            if visible_face is not None and np.count_nonzero(visible_face) < 100:
+                visible_face = None
+        if visible_face is None and overlap(mask) < 0.45:
+            if frame_output is not None:
+                np.savez_compressed(frame_output.with_suffix(".npz"), fused=fused, stereo=stereo,
+                                    projected=projected, mask=mask, expected_depth_m=expected_depth)
+            lp, rp, depth, mask, pixels, filled = localize_fused_face(
+                left, fused, stereo, masks, intrinsics, baseline, reference, projected, expected_depth,
+                search_radius_px=64)
+            track.frames = track.gray_pair(left, right)
+            track.pairs = np.empty((0, 2, 2), dtype=np.float32)
+            track.centers = np.array([lp, rp])
+            track.depth = track.seed_depth = depth
+            track.seed_center = lp.copy()
+            track.seed_mask = mask.astype(np.uint8)
+            track.seed_bbox_size = np.array(cv2.boundingRect(track.seed_mask)[2:])
+            track.camera_pose = pose
+            print(f"Terminal fused reanchor at {depth * 1000:.1f} mm with {pixels} face pixels "
+                  "and agreeing raw stereo anchors", flush=True)
+            return left, right, intrinsics, baseline, (track, int(mask.sum()), depth), pixels, filled
 
-    visible = mask & ~open_jaw_depth_mask(left.shape)
+    def binocular_observation(fused_depth=None, pixels=0, filled=0):
+        if tracked is None:
+            raise RuntimeError("Fused depth cannot initialize the target center")
+        try:
+            _, stereo_depth, inliers = track.reproject(left, right, intrinsics, track.camera_pose, pose)
+        except RuntimeError:
+            lp, rp, stereo_depth, inliers, pairs = target_matches(
+                left, right, mask, intrinsics, baseline, reference,
+                depth_hint=track.depth, return_pairs=True)
+            track.frames = track.gray_pair(left, right)
+            track.pairs = pairs.astype(np.float32)
+            track.centers = np.array([lp, rp])
+            track.seed_mask = mask.astype(np.uint8)
+            track.seed_center = lp.copy()
+            track.seed_depth = stereo_depth
+        track.camera_pose = pose
+        replenish_track(track, left, right, intrinsics, baseline, reference)
+        # A tiny fused fragment can be a background surface at a different
+        # distance from the binocular features that establish target identity.
+        depth = (fused_depth if fused_depth is not None and abs(fused_depth - stereo_depth) <= 0.025
+                 else stereo_depth)
+        track.depth = depth
+        area = int(mask.sum())
+        print(f"Fused layer covers {pixels / area:.0%} of target; "
+              f"kept center from {inliers} stereo pairs at {stereo_depth * 1000:.1f} mm", flush=True)
+        return left, right, intrinsics, baseline, (track, area, depth), pixels, filled
+
+    visible = visible_face if visible_face is not None else mask & ~jaw_mask
     valid = visible & np.isfinite(fused) & (fused >= 0.150) & (fused <= 0.30)
     if valid.sum() < 100:
-        raise RuntimeError("Current target silhouette has too few fused depth pixels")
+        return binocular_observation()
     # Use a current depth layer inside the observed silhouette; prevent pixels
     # from the support or adjacent surfaces from moving the tracking center.
     median_depth = float(np.median(fused[valid]))
     layer = valid & (abs(fused - median_depth) <= 0.025)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(layer.astype(np.uint8))
     if count == 1 or stats[1:, cv2.CC_STAT_AREA].max() < 100:
-        raise RuntimeError("Fused depth does not form a connected target region")
+        return binocular_observation()
     contour = labels == (1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     depth = float(np.median(fused[contour]))
     yy, xx = np.nonzero(contour)
-    lp = np.array([xx.mean(), yy.mean()])
+    area = int(mask.sum())
+    filled = int(np.count_nonzero(contour & (stereo <= 0)))
+    if visible_face is not None:
+        # The centroid of a surviving face can move just because more of the
+        # box is hidden. Measure a local offset around the face and apply it
+        # to the projected grasp center, preserving the face-to-center offset.
+        lp = cv2.perspectiveTransform(track.centers[0].reshape(1, 1, 2), warp)[0, 0]
+        window = cv2.dilate(contour.astype(np.uint8), np.ones((17, 17), np.uint8)).astype(bool)
+        projected_local = projected & window & ~jaw_mask
+        if np.count_nonzero(projected_local) >= len(xx):
+            local_y, local_x = np.nonzero(projected_local)
+            lp += np.clip([xx.mean() - local_x.mean(), yy.mean() - local_y.mean()], -6.0, 6.0)
+        if not np.isfinite(lp).all() or not (0 <= lp[0] < left.shape[1] and 0 <= lp[1] < left.shape[0]):
+            raise RuntimeError("Tracked box center left the camera frame")
+        mask = projected
+        area = int(mask.sum())
+        print(f"Tracking visible box face: {len(xx)} fused pixels at {depth * 1000:.1f} mm", flush=True)
+    elif len(xx) < 0.18 * area:
+        # Close to the depth floor, the connected layer may contain only
+        # a sliver. Prefer stereo when it can still verify the center.
+        try:
+            return binocular_observation(depth, len(xx), filled)
+        except RuntimeError as stereo_error:
+            if tracked is None:
+                raise
+            point = np.linalg.solve(intrinsics, [*track.centers[0], 1.0]) * track.depth
+            expected_depth = (np.linalg.solve(pose, track.camera_pose) @ [*point, 1.0])[2]
+            supported = np.count_nonzero(contour & projected) / len(xx)
+            if supported < 0.70 or abs(depth - expected_depth) > 0.035:
+                raise RuntimeError("Fused layer does not match the tracked target") from stereo_error
+            predicted_center = cv2.perspectiveTransform(
+                track.centers[0].reshape(1, 1, 2), warp)[0, 0]
+            projected_y, projected_x = np.nonzero(projected)
+            mask_y, mask_x = np.nonzero(mask)
+            shift = (np.array([np.median(mask_x), np.median(mask_y)])
+                     - np.array([np.median(projected_x), np.median(projected_y)]))
+            if not np.isfinite(predicted_center).all() or np.max(np.abs(shift)) > 18:
+                raise RuntimeError("Fused target silhouette shifted away from its projection") from stereo_error
+            lp = predicted_center + shift
+            print(f"Continuing from fused layer at {depth * 1000:.1f} mm: "
+                  f"{len(xx)} target pixels, {supported:.0%} inside the tracked silhouette", flush=True)
+    else:
+        lp = np.array([xx.mean(), yy.mean()])
     # The right projection is for overlays only. Never seed temporal stereo
     # tracking with disparities derived from interpolated pixels.
     rp = lp - [intrinsics[0, 0] * baseline / depth, 0.0]
@@ -646,8 +898,6 @@ def observe_fused_target(cycle, model, reference, tracked):
     track.seed_center = lp.copy()
     track.seed_depth = depth
     track.camera_pose = pose
-    area = int(mask.sum())
-    filled = int(np.count_nonzero(contour & (stereo <= 0)))
     return left, right, intrinsics, baseline, (track, area, depth), len(xx), filled
 
 
@@ -655,7 +905,7 @@ def terminal_feedback(cycle, model, reference, output, label, tracked):
     for attempt in range(3):
         try:
             left, right, intrinsics, baseline, tracked, pixels, filled = observe_fused_target(
-                cycle, model, reference, tracked)
+                cycle, model, reference, tracked, frame_output=output / f"{label}_sample_{attempt + 1}")
             break
         except RuntimeError as exc:
             reason = str(exc)
@@ -680,6 +930,20 @@ class MovingStereoFeedback:
         self.last_stamp = cycle.get_clock().now().nanoseconds
         self.updated = 0
         self.missed = 0
+        self.measurement = None
+
+    def at_endpoint(self):
+        if self.measurement is None:
+            return None
+        stamp, pose, observation = self.measurement
+        current = camera_pose(self.cycle)
+        age = self.cycle.get_clock().now().nanoseconds - stamp
+        relative = pose[:3, :3].T @ current[:3, :3]
+        if (0 <= age <= 450_000_000
+                and np.linalg.norm(current[:3, 3] - pose[:3, 3]) <= 0.002
+                and Rotation.from_matrix(relative).magnitude() <= np.deg2rad(1.0)):
+            return observation
+        return None
 
     def __call__(self):
         latest = self.cycle.latest
@@ -692,7 +956,8 @@ class MovingStereoFeedback:
                 or abs(stamp.nanoseconds - right_stamp.nanoseconds) > 35_000_000):
             return
         tf = self.cycle.tf
-        if tf.can_transform("base_link", "gripper_end", stamp):
+        exact_pose = tf.can_transform("base_link", "gripper_end", stamp)
+        if exact_pose:
             transform = tf.lookup_transform("base_link", "gripper_end", stamp)
         elif tf.can_transform("base_link", "gripper_end", Time()):
             transform = tf.lookup_transform("base_link", "gripper_end", Time())
@@ -701,17 +966,22 @@ class MovingStereoFeedback:
         else:
             return
         self.last_stamp = stamp.nanoseconds
+        self.measurement = None
         left, right = (image_array(msg, "bgr8") for msg in (left_msg, right_msg))
         intrinsics, baseline = stereo_calibration(self.cycle, left.shape)
         pose = camera_pose(self.cycle, transform.transform)
         try:
-            self.track.reproject(left, right, intrinsics, self.track.camera_pose, pose)
+            (lpoint, rpoint), depth, inliers = self.track.reproject(
+                left, right, intrinsics, self.track.camera_pose, pose)
         except RuntimeError:
             self.missed += 1
             return
         self.track.camera_pose = pose
         replenish_track(self.track, left, right, intrinsics, baseline, self.reference)
         self.updated += 1
+        if exact_pose and inliers >= 12 and 0.190 <= depth <= 0.350:
+            observation = (left, right, None, intrinsics, baseline, lpoint, rpoint, depth, inliers)
+            self.measurement = (stamp.nanoseconds, pose, observation)
 
 
 def level_fingertips(cycle, tracked, reference, guard, calibration):
@@ -738,9 +1008,6 @@ def level_fingertips(cycle, tracked, reference, guard, calibration):
     t, q = origin.translation, origin.rotation
     position = np.array([t.x, t.y, t.z])
     offset = rotation.apply(position - midpoint) - (position - midpoint)
-    # Bound the tip sweep about the fixed midpoint before sending the motion.
-    arc = float(np.linalg.norm(world_tips - midpoint, axis=1).max() * angle)
-    require_clearance(guard, position, -arc * normal)
     orientation = (rotation * Rotation.from_quat([q.x, q.y, q.z, q.w])).as_quat()
     feedback = MovingStereoFeedback(cycle, tracked[0], reference)
     cycle.move_terminal_step(offset, max_distance=float(np.linalg.norm(offset)) + 0.001,
@@ -751,7 +1018,7 @@ def level_fingertips(cycle, tracked, reference, guard, calibration):
     actual_tips = tips @ current[:3, :3].T + current[:3, 3]
     support = np.asarray(guard["support_plane_point_base_m"])
     previous_tip_clearance = float(np.min((world_tips - support) @ normal - uncertainty))
-    residual = max(0.0, previous_tip_clearance - require_clearance(guard, position, np.zeros(3)))
+    residual = max(0.0, previous_tip_clearance - path_clearance(guard, position, np.zeros(3)))
     clearance = float(np.min((actual_tips - support) @ normal - uncertainty)) - residual
     print(f"Leveled fingertips by {np.degrees(angle):.1f} degrees; height difference "
           f"{abs(np.diff(world_tips @ normal)[0]) * 1000:.1f} -> "
@@ -759,8 +1026,14 @@ def level_fingertips(cycle, tracked, reference, guard, calibration):
     return {**guard, "origin_base_m": [actual.x, actual.y, actual.z], "clearance_m": clearance}
 
 
+def terminal_position_error(goal, measured, normal):
+    error = np.asarray(goal, dtype=float) - np.asarray(measured, dtype=float)
+    height = float(error @ normal)
+    return error - height * normal, height
+
+
 def execute_terminal_steps(cycle, model, reference, output, planned_delta, planned_target, guard,
-                           *, tracked=None):
+                           *, tracked=None, allow_unconfirmed_close=False):
     delta = np.asarray(planned_delta, dtype=float)
     target = np.asarray(planned_target, dtype=float)
     cycle.sync()
@@ -769,15 +1042,8 @@ def execute_terminal_steps(cycle, model, reference, output, planned_delta, plann
     if (not np.isfinite([delta, target]).all() or np.linalg.norm(delta) < 0.001
             or np.linalg.norm(start + delta - target) > 0.008 or delta[2] >= 0):
         raise RuntimeError("Final approach preview expired or is outside its motion bounds")
-    lateral = camera_horizontal(cycle)
-    # Advance along the checked approach direction while leaving the lateral
-    # component under stereo control.
-    advance = delta.copy()
-    advance[:2] -= lateral * float(advance[:2] @ lateral)
-    norm = np.linalg.norm(advance)
-    if norm < 0.001:
-        raise RuntimeError("Final approach has no usable forward component")
-    advance /= norm
+    norm = np.linalg.norm(delta)
+    advance = delta / norm
     normal = np.asarray(guard["normal_base"], dtype=float)
     normal_drop = -float(advance @ normal)
     if normal_drop <= 0.0:
@@ -787,14 +1053,30 @@ def execute_terminal_steps(cycle, model, reference, output, planned_delta, plann
     final_advances = 0
     recovery = None
     recovered = False
-    clearance_recovered = False
-    final_correction_done = False
+    prior_terminal_error = None
+    moving_observation = None
     for index in count():
         label = f"terminal_step_{index:02d}"
+        use_motion = False
+        if moving_observation is not None and middle_advances == 1 and moving_observation[-2] >= 0.205:
+            current = cycle.end_pose().translation
+            position = np.array([current.x, current.y, current.z])
+            remaining = float((target - position) @ advance)
+            use_motion = remaining > 0.013
         try:
-            errors, depth, focal, tracked = terminal_feedback(
-                cycle, model, reference, output, label, tracked)
-        except TerminalTrackingError:
+            if use_motion:
+                left, right, _, intrinsics, baseline, lpoint, rpoint, depth, inliers = moving_observation
+                errors = stereo_offsets(output, label, left, right, lpoint, rpoint, depth, intrinsics, baseline)
+                focal = intrinsics[0, 0]
+                print(f"{label}: reused measured stereo from motion, {inliers} pairs at {depth * 1000:.1f} mm",
+                      flush=True)
+            else:
+                errors, depth, focal, tracked = terminal_feedback(
+                    cycle, model, reference, output, label, tracked)
+        except TerminalTrackingError as exc:
+            if allow_unconfirmed_close and final_advances > 0 and tracked is not None:
+                print(f"Terminal visual confirmation unavailable at the current pose: {exc}", flush=True)
+                return tracked, False
             if recovery is None or recovered:
                 raise
             previous_position, tracked, middle_advances, final_advances = recovery
@@ -805,86 +1087,68 @@ def execute_terminal_steps(cycle, model, reference, output, planned_delta, plann
             distance = float(np.linalg.norm(retreat))
             if distance < 0.001:
                 raise
-            clearance = require_clearance(guard, position, retreat)
+            clearance = path_clearance(guard, position, retreat)
             print(f"{label}: returning {distance * 1000:.1f} mm to the last verified segment start", flush=True)
             cycle.move_terminal_step(retreat, max_distance=norm + 0.008, clearance=clearance)
             recovered = True
+            prior_terminal_error = None
             continue
+        moving_observation = None
         recovery = None
         if not 0.120 <= depth <= 0.30:
             raise RuntimeError(f"Target depth {depth:.3f} m outside the final approach range")
-        error = max(map(abs, errors))
         cycle.sync()
         current = cycle.end_pose().translation
         position = [current.x, current.y, current.z]
-        # The preview's descent and clearance are defined along the support
-        # normal. Recompute that remaining travel after every lateral nudge.
-        remaining = float((np.asarray(position) - target) @ normal) / normal_drop
+        tangent, height = terminal_position_error(target, position, normal)
+        tangent_error = float(np.linalg.norm(tangent))
+        remaining = float((target - position) @ advance)
         clearance = clearance_at(guard, position)
-        minimum = float(guard["minimum_m"])
-        if clearance < minimum and final_advances == 2 and not clearance_recovered:
-            # A vertical retreat increases clearance along the whole path.
-            # Stop-short accuracy in the retreat must not undercut the plane.
-            lift = (minimum - clearance + 0.001) / normal[2]
-            if np.isfinite(lift) and 0.001 <= lift <= 0.012:
-                print(f"Pre-close clearance recovery: lift {lift * 1000:.1f} mm from "
-                      f"{clearance * 1000:.1f} mm clearance, then recheck stereo", flush=True)
-                cycle.move_terminal_step([0.0, 0.0, lift], clearance=clearance)
-                clearance_recovered = True
-                continue
-        clearance = require_clearance(guard, position, [0.0, 0.0, 0.0])
-        available = clearance - guard["minimum_m"]
-        safe_remaining = min(remaining, max(0.0, available) / normal_drop)
         if remaining > norm + 0.008 or current.z > start[2] + 0.005:
-            raise RuntimeError("Final approach no longer follows the checked height profile")
+            raise RuntimeError("Final approach no longer follows the checked motion profile")
         snapshot = (copy(tracked[0]), *tracked[1:])
-        middle_remaining = max(0.0, safe_remaining - 0.012)
+        middle_remaining = max(0.0, remaining - 0.012)
         if depth_drop > 0:
             middle_remaining = min(middle_remaining, (depth - 0.190) / depth_drop)
         if middle_advances < 2 and depth > 0.190 and middle_remaining >= 0.001:
             distance = middle_remaining / (2 - middle_advances)
             step = advance * max(0.001, distance)
-            end_clearance = require_clearance(guard, position, step)
+            end_clearance = path_clearance(guard, position, step)
             print(f"Intermediate advance {middle_advances + 1}/2: {np.linalg.norm(step) * 1000:.1f} mm, "
                   f"estimated clearance {end_clearance * 1000:.1f} mm", flush=True)
             recovery = (np.asarray(position), snapshot, middle_advances, final_advances)
             feedback = MovingStereoFeedback(cycle, tracked[0], reference)
             cycle.move_terminal_step(step, max_distance=norm + 0.008, clearance=end_clearance,
                                      on_feedback=feedback)
+            if middle_advances == 0:
+                moving_observation = feedback.at_endpoint()
             print(f"Intermediate stereo in motion: {feedback.updated} accepted, {feedback.missed} unmatched",
                   flush=True)
             middle_advances += 1
             continue
-        # Once in the grasp corridor, keep any subsequent adjustment lateral
-        # until the two final descent motions are complete.
         middle_advances = 2
-        if (safe_remaining <= 0.001 or final_advances == 2) and (error <= 14.0 or final_correction_done):
-            print(f"Terminal stop: estimated clearance {clearance * 1000:.1f} mm above table/support", flush=True)
-            return tracked
-        if error > 14.0:
-            if errors[0] * errors[1] < 0 and min(map(abs, errors)) > 14:
-                raise RuntimeError("Stereo views disagree on the horizontal correction direction")
-            last_correction = safe_remaining <= 0.001 or final_advances == 2
-            max_nudge = 0.006 if last_correction else (0.002 if depth < 0.160 else 0.004)
-            gain = 1.0 if last_correction else 0.65
-            signed_error = float(np.mean(errors))
-            amount = float(np.copysign(np.clip(gain * abs(signed_error) * depth / focal,
-                                               0.001, max_nudge), signed_error))
-            shift = lateral * amount
-            # Keep lateral correction tangent to the measured support plane.
-            correction = [*shift, -float(shift @ normal[:2]) / normal[2]]
-            clearance = require_clearance(guard, position, correction)
-            cycle.move_terminal_step(correction, clearance=clearance)
-            if last_correction:
-                final_correction_done = True
-            continue
-        distance = safe_remaining / (2 - final_advances)
-        if distance < 0.001:
-            distance = safe_remaining
-        step = advance * distance
-        end_clearance = require_clearance(guard, position, step)
-        print(f"Pre-close descent {final_advances + 1}/2: {distance * 1000:.1f} mm, "
-              f"estimated clearance {end_clearance * 1000:.1f} mm", flush=True)
+        print(f"Measured terminal error: plane {tangent_error * 1000:.1f} mm, "
+              f"height {height * 1000:+.1f} mm", flush=True)
+        if tangent_error <= 0.008 and abs(height) <= 0.004 and clearance >= 0:
+            return tracked, True
+        position_error = float(np.hypot(tangent_error, height))
+        if prior_terminal_error is not None and position_error > prior_terminal_error - 0.001:
+            raise RuntimeError("Terminal position correction did not converge")
+        prior_terminal_error = position_error
+
+        # Keep the in-plane displacement independent of the remaining height.
+        # If height is already satisfied, the next move stays on the plane.
+        segments = max(1, 2 - final_advances)
+        step = tangent / segments + normal * (height / segments)
+        if np.linalg.norm(step) < 0.001:
+            raise RuntimeError("Measured grasp location is outside the usable terminal motion")
+        end_clearance = path_clearance(guard, position, step)
+        if end_clearance < float(guard["minimum_m"]):
+            raise RuntimeError(f"Terminal move would cross the measured support plane ({end_clearance * 1000:.1f} mm)")
+        print(f"Terminal correction {final_advances + 1}: "
+              f"plane {np.linalg.norm(tangent / segments) * 1000:.1f} mm, "
+              f"height {height / segments * 1000:+.1f} mm, clearance {end_clearance * 1000:.1f} mm",
+              flush=True)
         recovery = (np.asarray(position), snapshot, middle_advances, final_advances)
         feedback = MovingStereoFeedback(cycle, tracked[0], reference)
         cycle.move_terminal_step(step, max_distance=norm + 0.008, clearance=end_clearance,
@@ -893,6 +1157,51 @@ def execute_terminal_steps(cycle, model, reference, output, planned_delta, plann
               flush=True)
         final_advances += 1
 
+
+
+def center_contact_line(cycle, model, reference, tracked, guard, calibration):
+    """Place the leveled line between the fingertips across the target body."""
+    left, _, intrinsics, baseline, tracked, _, _ = observe_fused_target(
+        cycle, model, reference, tracked)
+    track, _, depth = tracked
+    cycle.sync()
+    tips, _ = load_calibrated_tips(calibration, intrinsics, baseline, left.shape,
+                                   cycle.health(idle=True).position)
+    rotation = camera_pose(cycle)[:3, :3]
+    normal = np.asarray(guard["normal_base"])
+    jaw_axis = rotation @ (tips[1] - tips[0])
+    across = np.cross(normal, jaw_axis)
+    across /= np.linalg.norm(across)
+    body_point = np.linalg.solve(intrinsics, [*track.centers[0], 1.0]) * depth
+    offset = float(across @ (rotation @ (body_point - tips.mean(axis=0))))
+    if not np.isfinite(offset):
+        raise RuntimeError("Target contact-line offset is unavailable")
+    if abs(offset) >= 0.002:
+        shift = across * np.clip(offset, -0.014, 0.014)
+        position, _ = cycle.measured_tool_pose()
+        clearance = path_clearance(guard, position, shift)
+        print(f"Body contact-line offset {offset * 1000:+.1f} mm, "
+              f"tangent correction {np.linalg.norm(shift) * 1000:.1f} mm", flush=True)
+        feedback = MovingStereoFeedback(cycle, track, reference)
+        cycle.move_terminal_step(shift, max_distance=0.014, clearance=clearance, on_feedback=feedback)
+    return tracked
+
+
+def preclose_lateral_step(center, depth, intrinsics, baseline, shape, rotation, normal):
+    """Convert wrist-image horizontal error into a support-parallel move."""
+    tip, axis = jaw_axis_optical(intrinsics, baseline, shape)
+    axis_point = axis_point_at_depth(tip, axis, depth)
+    error = float(center[0] - project_axis_point(axis_point, intrinsics)[0])
+    # The relevant error is against the jaw axis evaluated at the target's
+    # depth, so an optical Z displacement also changes the required X.
+    optical_slope = np.array([1.0, 0.0, -axis[0] / axis[2]])
+    tangent = rotation @ optical_slope
+    tangent -= normal * (tangent @ normal)
+    gain = float(tangent @ tangent)
+    if not np.isfinite(error) or not np.isfinite(gain) or gain < 1e-6:
+        raise RuntimeError("Pre-close lateral displacement is unavailable")
+    shift = tangent * (error * depth / intrinsics[0, 0] / gain)
+    return error, shift
 
 
 def reference_from_bbox(image, bbox):
@@ -912,7 +1221,7 @@ def prepare_bbox_run(cycle, model, bbox, output):
     # Opening is checked by the driver and its independent encoder feedback.
     cycle.open_gripper(OPEN_TARGET)
     if not at_observation:
-        cycle.move_joints(OBSERVATION, "RS observation pose")
+        cycle.raise_to_observation()
     left, right, depth, stamp = synced_frames(cycle)
     cv2.imwrite(str(output / "left_rgb.jpg"), left)
     cv2.imwrite(str(output / "right_rgb.jpg"), right)
@@ -964,6 +1273,8 @@ def main():
     parser.add_argument("--support-height-mm", type=float,
                         help="Measured upper bound of local support height above the table")
     parser.add_argument("--min-open-rad", type=float, default=OPEN_TARGET - POSITION_TOLERANCE)
+    parser.add_argument("--hold-torque-nm", type=float, default=DEFAULT_HOLD_TORQUE_NM,
+                        help="motor torque limit during contact hold, in N·m (default: %(default)s)")
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument("--resume-close-at-target", action="store_true",
                         help="resume at an already reached relative grasp point; skip both approach stages")
@@ -972,6 +1283,10 @@ def main():
     resume.add_argument("--resume-at-handoff", action="store_true",
                         help="resume a stopped approach after revalidating the selected target in both eyes")
     parser.add_argument("--output", type=Path, default=Path("/workspace/out/rs_segmented_pick"))
+    parser.add_argument("--stop-before-close", action="store_true",
+                        help="finish the measured approach and leave the gripper open")
+    parser.add_argument("--handheld-follow", action="store_true",
+                        help="follow a hand-held target and stop at a measured stand-off")
     args = parser.parse_args()
     x, y, w, h = args.bbox
     if x < 0 or y < 0 or w <= 0 or h <= 0:
@@ -980,6 +1295,8 @@ def main():
         parser.error("--fraction must be in [0.05, 1.0]")
     if not 10.0 <= args.lift_mm <= 50.0:
         parser.error("--lift-mm must be in [10, 50]")
+    if not 0.25 <= args.hold_torque_nm <= 0.45:
+        parser.error("--hold-torque-nm must be in [0.25, 0.45]")
     if args.support_height_mm is not None and not 0 <= args.support_height_mm <= 250:
         parser.error("--support-height-mm must be in [0, 250]")
     if not MIN_OPEN_TARGET - POSITION_TOLERANCE <= args.min_open_rad <= OPEN_TARGET:
@@ -989,6 +1306,8 @@ def main():
 
     if args.auto_start and (args.resume_close_at_target or args.resume_at_handoff or args.resume_at_standoff):
         parser.error("--auto-start and the resume options cannot be combined")
+    if args.handheld_follow and (args.resume_close_at_target or args.resume_at_handoff or args.resume_at_standoff):
+        parser.error("--handheld-follow must start from the observation workflow")
     if args.auto_start:
         args.output.mkdir(parents=True, exist_ok=True)
         args.output = Path(tempfile.mkdtemp(prefix="run_", dir=args.output))
@@ -1001,6 +1320,7 @@ def main():
     model = FastSAM("/workspace/yolo/FastSAM-s.pt")
     rclpy.init()
     cycle = TargetPrep()
+    cycle.hold_torque_nm = args.hold_torque_nm
     try:
         cycle.sync()
         if args.auto_start:
@@ -1010,6 +1330,9 @@ def main():
             raise RuntimeError(f"Pick stage requires the gripper open at least {args.min_open_rad:.2f} rad")
         guard_file = args.output / "support_guard.json"
         tracked = None
+        approach_started = None
+        terminal_goal = None
+        terminal_confirmed = True
         if args.resume_close_at_target:
             if not guard_file.is_file():
                 raise RuntimeError("A measured table/support clearance is required before resuming closure")
@@ -1020,8 +1343,18 @@ def main():
                 if args.fraction != 1.0:
                     raise RuntimeError("Stand-off resume requires a full terminal approach")
                 if standoff_guard.is_file():
+                    left, right, fused, raw = synced_frames(cycle, require_stereo_depth=True)
+                    intrinsics, baseline = stereo_calibration(cycle, left.shape)
+                    try:
+                        track, area = seed_terminal_track(left, right, model, reference, intrinsics, baseline,
+                                                          bbox=args.bbox, depth_map=raw)
+                    except RuntimeError as exc:
+                        print(f"Stand-off resume will reacquire from appearance ({exc})", flush=True)
+                    else:
+                        track.camera_pose = camera_pose(cycle)
+                        tracked = (track, area, track.depth)
                     near_bbox, depth = align_at_standoff(cycle, model, reference, args.output,
-                                                          json.loads(standoff_guard.read_text()))
+                                                          json.loads(standoff_guard.read_text()), tracked=tracked)
                 else:
                     # Reconstruct from current synchronized stereo when a previous
                     # process stopped before persisting its clearance model.
@@ -1054,14 +1387,15 @@ def main():
                           *map(str, args.bbox), "--rs-handeye", str(HAND_EYE)]
                 handoff_file = args.output / "handoff.json"
                 handoff_file.unlink(missing_ok=True)
-                print(f"STEP 1/2: dual-eye IBVS to the {args.handoff_near_mm:.0f}–"
-                      f"{args.handoff_far_mm:.0f} mm handoff", flush=True)
-                subprocess.run(vision + ["--rs-ibvs", "--rs-handoff", "--rs-handoff-save",
-                                         str(handoff_file),
-                                         "--rs-handoff-near-mm", str(args.handoff_near_mm),
-                                         "--rs-handoff-far-mm", str(args.handoff_far_mm),
-                                         "--rs-disparity-only-mm", "230"],
-                               cwd=GRASP_SERVO_DIR, check=True)
+                approach_started = time.monotonic()
+                near_mm, far_mm = args.handoff_near_mm, args.handoff_far_mm
+                print(f"Dual-eye IBVS to the {near_mm:.0f}–{far_mm:.0f} mm handoff", flush=True)
+                command = vision + ["--rs-ibvs", "--rs-handoff", "--rs-handoff-save",
+                                    str(handoff_file), "--rs-handoff-near-mm", str(near_mm),
+                                    "--rs-handoff-far-mm", str(far_mm), "--rs-disparity-only-mm", "230"]
+                if args.handheld_follow:
+                    command += ["--rs-handheld-follow"]
+                subprocess.run(command, cwd=GRASP_SERVO_DIR, check=True)
                 if not handoff_file.is_file():
                     raise RuntimeError("IBVS did not create a tracked target handoff")
                 handoff = json.loads(handoff_file.read_text())
@@ -1092,14 +1426,31 @@ def main():
                         raise RuntimeError(f"Reobserved target at {depth:.3f} m is outside the verified handoff range")
                 track.camera_pose = camera_pose(cycle)
                 tracked = (track, area, track.depth)
+                near_bbox = cv2.boundingRect(track.seed_mask)
                 cv2.imwrite(str(args.output / "handoff_track_left.png"), left)
                 cv2.imwrite(str(args.output / "handoff_track_right.png"), right)
                 print(f"Geometric handoff: {len(track.pairs)} verified stereo pairs, "
                       f"depth {track.depth * 1000:.1f} mm", flush=True)
+                if args.handheld_follow:
+                    samples = []
+                    for _ in range(5):
+                        left, right, _, _ = synced_frames(cycle, require_depth=False)
+                        pose = camera_pose(cycle)
+                        centers, measured_depth, inliers = track.reproject(
+                            left, right, intrinsics, track.camera_pose, pose, maximum_depth=0.45)
+                        track.camera_pose = pose
+                        point = np.linalg.solve(intrinsics, [*centers[0], 1.0]) * measured_depth
+                        samples.append({
+                            "position_base_m": (pose[:3, :3] @ point + pose[:3, 3]).tolist(),
+                            "stereo_pairs": inliers,
+                        })
+                    (args.output / "handheld_standoff.json").write_text(json.dumps(samples))
+                    print("Handheld follow and stand-off stereo observations complete; gripper remains open", flush=True)
+                    return
             print("STEP 2/2: segmented approach with a fresh measurement at stand-off", flush=True)
             guard_file.unlink(missing_ok=True)
             near_vision = [sys.executable, str(GRASP_SERVO_DIR / "hardware_pick.py"),
-                           "--arm-model", "rs", "--execute", "--rs-relative",
+                           "--arm-model", "rs", "--execute", "--rs-relative", "--rs-measure-clearance-only",
                            "--rs-handeye", str(HAND_EYE), "--rs-tip-mm", *TIP_MM,
                            "--rs-min-open-rad", str(args.min_open_rad)]
             tip_calibration = args.tip_calibration or HERE / "tip_calibration.json"
@@ -1131,32 +1482,49 @@ def main():
                                          "--rs-terminal-overlay", str(overlay),
                                          "--rs-relative-fraction", str(fraction)]
                 segmented_standoff = not final_stage and tracked is not None
+                if index > 0 and standoff_guard.is_file():
+                    command += ["--rs-support-reference", str(standoff_guard)]
                 if index > 0 or segmented_standoff:
                     preview = args.output / ("standoff_motion.json" if segmented_standoff else "terminal_motion.json")
                     preview.unlink(missing_ok=True)
                     command.remove("--execute")
-                    if index > 0 and standoff_guard.is_file():
-                        command += ["--rs-support-reference", str(standoff_guard)]
                     command += ["--rs-relative-preview-save", str(preview)]
                 subprocess.run(command, cwd=GRASP_SERVO_DIR, check=True)
                 if index > 0:
                     motion = json.loads(preview.read_text())
-                    tracked = execute_terminal_steps(cycle, model, reference, args.output,
-                                           motion["delta_base_m"], motion["target_base_m"],
-                                           json.loads(guard_file.read_text()), tracked=tracked)
+                    terminal_goal = motion["target_base_m"]
+                    tracked, terminal_confirmed = execute_terminal_steps(
+                        cycle, model, reference, args.output, motion["delta_base_m"],
+                        motion["target_base_m"], json.loads(guard_file.read_text()), tracked=tracked,
+                        allow_unconfirmed_close=not args.require_live_tip_measurement and not args.stop_before_close)
                 if segmented_standoff:
+                    standoff_started = time.monotonic()
                     execute_standoff_steps(cycle, model, reference, args.output,
                                            json.loads(preview.read_text()),
                                            json.loads(standoff_guard.read_text()), tracked)
                 if not final_stage:
                     alignment_guard = json.loads(standoff_guard.read_text())
                     if tracked is not None and tip_calibration.is_file():
-                        alignment_guard = level_fingertips(cycle, tracked, reference, alignment_guard,
-                                                           tip_calibration)
+                        leveled_guard = level_fingertips(cycle, tracked, reference, alignment_guard,
+                                                        tip_calibration)
+                        if leveled_guard is not alignment_guard:
+                            try:
+                                reanchor_stereo_track(cycle, tracked[0], model, "After fingertip leveling",
+                                                      reference, prefer_fused=True)
+                            except RuntimeError as exc:
+                                print(f"After fingertip leveling: fused reanchor unavailable ({exc})", flush=True)
+                        alignment_guard = leveled_guard
                     near_bbox, depth = align_at_standoff(cycle, model, reference, args.output,
                                                           alignment_guard, tracked=tracked)
                     print(f"Aligned stand-off: bbox={near_bbox}, depth={depth:.3f} m", flush=True)
+                    if segmented_standoff:
+                        print(f"Pre-approach and stand-off alignment: "
+                              f"{time.monotonic() - standoff_started:.1f} s", flush=True)
 
+        calibration = args.tip_calibration or HERE / "tip_calibration.json"
+        if terminal_goal is None and tracked is not None and calibration.is_file():
+            tracked = center_contact_line(cycle, model, reference, tracked,
+                                          json.loads(guard_file.read_text()), calibration)
         cycle.sync()
         before_image, before_right, _, _ = synced_frames(cycle, require_depth=False)
         args.output.mkdir(parents=True, exist_ok=True)
@@ -1168,19 +1536,60 @@ def main():
             left_center, right_center, depth, count = target_matches(
                 before_image, before_right, mask, intrinsics, baseline, reference)
         else:
-            before_image, before_right, intrinsics, baseline, tracked, count, filled = observe_fused_target(
-                cycle, model, reference, tracked)
+            correcting_lateral = False
+            try:
+                before_image, before_right, intrinsics, baseline, tracked, count, filled = observe_fused_target(
+                    cycle, model, reference, tracked)
+                if terminal_goal is not None and terminal_confirmed:
+                    guard = json.loads(guard_file.read_text())
+                    normal = np.asarray(guard["normal_base"])
+                    previous_error = np.inf
+                    for _ in range(2):
+                        correcting_lateral = True
+                        track, _, depth = tracked
+                        cycle.sync()
+                        error, shift = preclose_lateral_step(
+                            track.centers[0], depth, intrinsics, baseline, before_image.shape,
+                            camera_pose(cycle)[:3, :3], normal)
+                        distance = float(np.linalg.norm(shift))
+                        if distance < 0.001 or abs(error) >= previous_error:
+                            break
+                        if distance > 0.014:
+                            shift *= 0.014 / distance
+                        position, _ = cycle.measured_tool_pose()
+                        clearance = path_clearance(guard, position, shift)
+                        if clearance < float(guard["minimum_m"]):
+                            raise RuntimeError("Pre-close lateral move would cross the support clearance")
+                        print(f"Pre-close lateral correction: {error:+.1f} px at {depth * 1000:.1f} mm, "
+                              f"support-parallel step {np.linalg.norm(shift) * 1000:.1f} mm", flush=True)
+                        cycle.move_terminal_step(shift, max_distance=0.014, clearance=clearance,
+                                                 on_feedback=MovingStereoFeedback(cycle, track, reference))
+                        terminal_goal = np.asarray(terminal_goal) + shift
+                        previous_error = abs(error)
+                        correcting_lateral = False
+                        before_image, before_right, intrinsics, baseline, tracked, count, filled = (
+                            observe_fused_target(cycle, model, reference, tracked))
+            except RuntimeError as exc:
+                if (correcting_lateral or terminal_goal is None
+                        or args.require_live_tip_measurement or args.stop_before_close):
+                    raise
+                terminal_confirmed = False
+                count = filled = 0
+                print(f"Pre-close visual confirmation unavailable: {exc}; "
+                      "retaining the last target observation for lift verification", flush=True)
             track, before_area, depth = tracked
             left_center, right_center = track.centers
             mask = projected_target_mask(track, before_image.shape)
             before_center = left_center
             cv2.imwrite(str(args.output / "before_close.jpg"), before_image)
             cv2.imwrite(str(args.output / "before_close_right.jpg"), before_right)
-            print(f"Pre-close fused target: {count} pixels ({filled} interpolated), "
-                  f"depth {depth * 1000:.1f} mm", flush=True)
-        left_error, right_error = stereo_offsets(args.output, "preclose_alignment", before_image, before_right,
-                                                 left_center, right_center, depth, intrinsics, baseline)
-        print(f"Pre-close lateral offsets: left {left_error:+.1f} px, right {right_error:+.1f} px", flush=True)
+            if count:
+                print(f"Pre-close fused target: {count} pixels ({filled} interpolated), "
+                      f"depth {depth * 1000:.1f} mm", flush=True)
+        if terminal_confirmed:
+            left_error, right_error = stereo_offsets(args.output, "preclose_alignment", before_image, before_right,
+                                                     left_center, right_center, depth, intrinsics, baseline)
+            print(f"Pre-close lateral offsets: left {left_error:+.1f} px, right {right_error:+.1f} px", flush=True)
         print(f"Target before close: center={before_center.round(1).tolist()}, area={before_area:.0f}", flush=True)
 
         # FastSAM inference blocks this node's callback processing; refresh
@@ -1188,9 +1597,19 @@ def main():
         cycle.sync()
         guard = json.loads(guard_file.read_text())
         pose = cycle.end_pose().translation
-        clearance = require_clearance(guard, [pose.x, pose.y, pose.z], [0.0, 0.0, 0.0])
+        clearance = path_clearance(guard, [pose.x, pose.y, pose.z], [0.0, 0.0, 0.0])
         tip_calibration = args.tip_calibration or HERE / "tip_calibration.json"
         descent = measured_descent(guard, [pose.x, pose.y, pose.z])
+        if terminal_goal is not None:
+            tangent, height = terminal_position_error(
+                terminal_goal, [pose.x, pose.y, pose.z], np.asarray(guard["normal_base"]))
+            distance = float(np.linalg.norm(tangent))
+            print(f"Pre-close measured endpoint: plane error {distance * 1000:.1f} mm, "
+                  f"height error {height * 1000:+.1f} mm", flush=True)
+            if not np.isfinite(clearance) or clearance < float(guard["minimum_m"]):
+                raise RuntimeError("Measured pre-close pose crosses the support clearance")
+            if terminal_confirmed and (distance > 0.008 or abs(height) > 0.004):
+                raise RuntimeError("Measured pre-close pose has not reached the grasp endpoint")
         if args.require_live_tip_measurement:
             if not tip_calibration.is_file():
                 raise RuntimeError("Live fingertip measurement requires a calibrated landmark file")
@@ -1239,26 +1658,59 @@ def main():
                     measured, lower = measured_tip_insertion(points, tips, uncertainty, support_normal)
             except RuntimeError as exc:
                 raise RuntimeError(f"Current stereo did not measure both fingertip insertions: {exc}") from exc
+            if np.min(lower) <= 0:
+                raise RuntimeError("Live stereo could not verify both fingertips below the target surface")
+            jaw_axis = tips[1] - tips[0]
+            across = np.cross(support_normal, jaw_axis)
+            across /= np.linalg.norm(across)
+            span = (points - tips.mean(axis=0)) @ across
+            lo, hi = np.quantile(span, [0.10, 0.90])
+            print(f"Pre-close measured target span across the fingertips: "
+                  f"[{lo * 1000:+.1f}, {hi * 1000:+.1f}] mm", flush=True)
+            if not np.isfinite([lo, hi]).all() or lo > 0.008 or hi < -0.008:
+                raise RuntimeError("Live stereo shows the fingertips are outside the target footprint")
             print(f"Pre-close measured left/right insertion: {(measured * 1000).round(1).tolist()} mm; "
                   f"conservative bounds: {(lower * 1000).round(1).tolist()} mm", flush=True)
         print(f"Pre-close measured descent: {descent * 1000:.1f} mm; "
               f"estimated clearance: {clearance * 1000:.1f} mm", flush=True)
+        if approach_started is not None:
+            print(f"Observation-to-pre-close approach: {time.monotonic() - approach_started:.1f} s", flush=True)
+        if args.stop_before_close:
+            print("Approach complete at the pre-close pose; gripper remains open", flush=True)
+            return
+        if not terminal_confirmed:
+            print("Closing at the current terminal pose without fresh visual confirmation", flush=True)
         cycle.close_on_target()
         contact_left, contact_right, _, _ = synced_frames(cycle, require_depth=False)
         cv2.imwrite(str(args.output / "at_contact_left.jpg"), contact_left)
         cv2.imwrite(str(args.output / "at_contact_right.jpg"), contact_right)
-        cycle.lift(args.lift_mm / 1000.0, holding=True)
+        lift_distance = args.lift_mm / 1000.0
+        position, orientation = cycle.measured_tool_pose()
+        setdown_file = args.output / "setdown_pose.json"
+        pending = setdown_file.with_suffix(".tmp")
+        pending.write_text(json.dumps({
+            "position_base_m": position.tolist(),
+            "orientation_xyzw": orientation.tolist(),
+            "requested_lift_m": lift_distance,
+        }))
+        pending.replace(setdown_file)
+        cycle.lift(lift_distance, holding=True)
         cycle.poll(0.5)
         after_image, after_right, _, _ = synced_frames(cycle)
         cv2.imwrite(str(args.output / "after_lift.jpg"), after_image)
         cv2.imwrite(str(args.output / "after_lift_right.jpg"), after_right)
         after_intrinsics, after_baseline = stereo_calibration(cycle, after_image.shape)
-        contact_center, contact_area, _, contact_depth = lift_target_measurement(
-            contact_left, contact_right, model, reference, after_intrinsics, after_baseline)
-        after_center, after_area, after_id, after_depth = lift_target_measurement(
-            after_image, after_right, model, reference, after_intrinsics, after_baseline)
+        contact_center, contact_right_center, contact_area, _, contact_depth = lift_target_measurement(
+            contact_left, contact_right, model, reference, after_intrinsics, after_baseline,
+            left_anchor=left_center, right_anchor=right_center, anchor_area=before_area,
+            anchor_depth=depth)
+        after_center, after_right_center, after_area, after_id, after_depth = lift_target_measurement(
+            after_image, after_right, model, reference, after_intrinsics, after_baseline,
+            left_anchor=contact_center, right_anchor=contact_right_center, anchor_area=contact_area,
+            anchor_depth=contact_depth)
         cycle.sync()
-        shift = float(np.linalg.norm(after_center - contact_center))
+        shift = float(max(np.linalg.norm(after_center - contact_center),
+                          np.linalg.norm(after_right_center - contact_right_center)))
         area_ratio = after_area / contact_area
         depth_shift = abs(after_depth - contact_depth)
         print(f"Target after lift relative to closed contact: FastSAM {after_id}, "
