@@ -390,6 +390,15 @@ def process_pair(left0, right0, mono, work_w, work_h, rect=None, sigma=12.0,
         rect = cc.build_rectification(work_w, work_h)
     lr = cv2.remap(left, rect["left_map1"], rect["left_map2"], cv2.INTER_LINEAR)
     rr = cv2.remap(right, rect["right_map1"], rect["right_map2"], cv2.INTER_LINEAR)
+    return process_rectified_pair(lr, rr, mono, rect, sigma=sigma, m_prior=m_prior,
+                                  fit_roi=fit_roi, fit_mode=fit_mode, fit_z_min=fit_z_min,
+                                  fit_z_max=fit_z_max, fit_near_weight=fit_near_weight,
+                                  min_depth_mm=min_depth_mm)
+
+
+def process_rectified_pair(lr, rr, mono, rect, sigma=12.0, m_prior=None, fit_roi=None,
+                           fit_mode="linear", fit_z_min=150.0, fit_z_max=1000.0,
+                           fit_near_weight=False, min_depth_mm=150.0):
     nd = max(16, min(256, cc.disparities_for_min_depth(rect["focal_px"], min_depth_mm)))
     d_stereo = build_disparity(lr, rr, nd)
 
