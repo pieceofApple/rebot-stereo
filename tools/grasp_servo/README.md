@@ -11,6 +11,7 @@
 | `visual_approach.py` | 真机与仿真共用的双目 NanoTrack 逼近和对中循环 |
 | `mujoco_approach.py` | ROS 2 + MuJoCo 腕部双目仿真与真值记录 |
 | `hardware_pick.py` | 真机目标选定、NanoTrack 逼近、HGGD、末端闭环与执行 |
+| [`strategies/rs_orange_pick/`](strategies/rs_orange_pick/README.md) | 从 RS 六轴零位执行橘子识别、逼近、闭爪及抬升验证 |
 | `cam_web.py --hardware` | 真机六面板只读网页，包含双目跟踪和实际逼近方向 |
 | `joint_move.py` | 关节空间轨迹（FollowJointTrajectory） |
 | `moveit_joint.py` | MoveIt2 关节目标（限位校验 + 执行） |
@@ -18,7 +19,7 @@
 | `state_writer.py` | FK 状态写入 `.handeye/state.json` |
 | `run.sh` | 在容器内执行任意脚本（自动 source ROS） |
 | `ros2.sh` | 在容器内执行 ros2 命令（自动 source ROS） |
-| `start_session.sh` | 默认启动 RS 驱动、MoveIt 和 FK，`MODEL=dm` 启动原视觉抓取链路 |
+| `start_session.sh` | 默认启动 DM 视觉抓取链路，`MODEL=rs` 启动 RS 驱动、MoveIt 和 FK |
 | `stop_session.sh` | 安全收尾：停管线→safe_home→disable |
 | `scan_motors.sh` | 停驱动→扫描电机 ID→重启（扫描需独占串口） |
 | `diagnostics/moveit_probe.py` | 只规划不执行，验证 MoveIt/TF |
@@ -27,12 +28,39 @@
 ## B601-RS 真机模型
 
 ```bash
-ARM_DEV=can0 bash tools/grasp_servo/start_session.sh
+MODEL=rs ARM_DEV=can0 bash tools/grasp_servo/start_session.sh
 ```
 
 默认通过 SocketCAN 连接，驱动和 MoveIt 均加载上游 B601-RS URDF。MoveIt 同时使用 RS 的 SRDF 和关节限位。FK 输出以 `gripper_end` 为末端帧。驱动启动会使能机械臂。
 
-RS 会话只启动驱动、MoveIt 和 FK。下文的视觉抓取流程使用 DM 的 `end_link`、手眼外参、限位和夹爪参数。RS 视觉抓取需要针对新末端重新标定并适配这些参数。
+RS 会话启动驱动、MoveIt 和 FK。相机在线时，可以从当前位置预览目标深度和 URDF 关节限位。
+
+```bash
+python3 hardware_pick.py --arm-model rs --find-ball
+```
+
+从当前姿态验证一次 **10 mm** 基座 Z 轴低速粗逼近，可在同一目录运行以下命令。共享双目 NanoTrack 循环会复测运动后的光轴深度。该模式默认执行一步。指定 `--rs-coarse-steps 3` 可连续执行三步，每步都要求新双目帧确认深度缩短。
+
+```bash
+python3 hardware_pick.py --arm-model rs --find-ball --rs-coarse --execute
+```
+
+在 `tools/grasp_servo` 目录运行。加入 `--execute --rs-handeye <已验证的外参.json> --rs-tip-offset-m <实测米数>` 后，RS 路径调用共享的双目 NanoTrack 100 mm 逼近和 50 mm 对中。外参 JSON 需包含 `parent: gripper_end`、`child: rebot_hardware_camera_optical` 和以米为单位的 4×4 矩阵 `T`。指尖偏移沿 `gripper_end` 的 +X 轴测量。执行还需要在线 `base_link → gripper_end` TF 和可拟合的桌面。RS 入口从当前位置开始，在对中后结束。下文的完整抓取流程适用于 DM。
+
+RS 橘子复测使用以下入口。先清空运动范围，在工作台放好橘子。回零入口会松爪、向上退离桌面、经观察位返回六轴零位。抓取入口从零位开始，先张爪并抬到 RS 观察位，再用双目 NanoTrack / IBVS 逼近。在相机深度约 200 mm 时，用一次有效双目测量规划有桌面净空的末段位移。闭爪检测到接触后切换轻力保持，最后用短程抬升和左右目画面复核。
+
+```bash
+bash tools/grasp_servo/strategies/rs_orange_pick/run.sh --execute --reset-only
+bash tools/grasp_servo/strategies/rs_orange_pick/run.sh --execute
+```
+
+其他物体使用两步 RS 分割抓取策略。第一步从六轴零位打开夹爪、移动到观察位并输出 FastSAM 实例叠图；模型查看叠图后选择目标 bbox。第二步把 bbox 传入，按相同的双目逼近和目标到爪尖相对坐标方法执行末段移动、闭爪和抬升复核。
+
+```bash
+bash tools/grasp_servo/strategies/rs_segmented_pick/run.sh prepare
+# 查看 out/rs_segmented_pick/left_fastsam.jpg 后选择目标 bbox
+bash tools/grasp_servo/strategies/rs_segmented_pick/run.sh pick --bbox X Y W H
+```
 
 ## B601-DM 真机视觉闭环
 
@@ -41,8 +69,8 @@ RS 会话只启动驱动、MoveIt 和 FK。下文的视觉抓取流程使用 DM 
 在驱动容器对应的工作空间内重新构建 `rebot_stereo_grasp` 后，从仓库根目录运行：
 
 ```bash
-# DM 真机模式，启动驱动、MoveIt2、腕部相机和只读网页
-MODEL=dm bash tools/grasp_servo/start_session.sh
+# 默认 DM 真机模式，启动驱动、MoveIt2、腕部相机和只读网页
+bash tools/grasp_servo/start_session.sh
 
 # 可单独启动观察窗口服务，端口应与已有服务错开
 bash tools/grasp_servo/run.sh cam_web.py --hardware --port 8081
@@ -56,6 +84,8 @@ bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H
 
 ### 使用腕部双目执行抓取
 
+工作台上的橙球可用 `hardware_pick.py --find-ball --execute` 自动抓取。机械臂先到观察位并核对六轴反馈；FastSAM 在到位后的同步画面分割，程序按橙球颜色选定实例和框。目标不可用时切换候选观察位。橙球通过双目图像视觉伺服（IBVS）依次对中到指尖前 100 mm 和 50 mm。控制器以左目归一化球心和双目视差为反馈，使用 Chaumette 和 Hutchinson 的交互矩阵计算相机平移，每步由 MoveIt 规划并在到位后用新帧闭环。随后根据同一目标的掩码计算 HGGD 姿态；候选失效时使用球体几何姿态。省略 `--execute` 在标准观察位只验证 FastSAM 和目标选择。
+
 真机闭环使用夹爪上同一台双目相机。确保腕部双目内参与 `end_link` 到相机光学坐标系的手眼外参已标定。只在加 `--execute` 时执行动作。
 
 ```bash
@@ -65,6 +95,32 @@ bash tools/grasp_servo/run.sh hardware_pick.py --bbox X Y W H --execute
 脚本匹配 FastSAM 的目标实例，左右 NanoTrack 依次逼近 100 mm、对中到 50 mm。HGGD 在冻结的目标掩码内生成抓取候选。腕部闭环同时记录同一掩码内带可靠双目深度的特征点，并在预抓取位和闭爪前重新匹配这些点。用手眼外参把目标相对位移换算为末端平移修正；姿态参考仍来自机械臂 TF。视觉残差在 4 mm 内才继续，单步修正限 12 mm、累计限 40 mm。目标缺少纹理、特征被夹指遮住或超出双目近距量程，无法获得可靠复测时，脚本停止。抓取结束通过夹爪反馈确认夹持。 真机双目光学深度下限为 **177 mm**，从左目光心沿光轴计算。它与夹爪参考点到目标的 100 mm、50 mm 停距采用不同的参考点。相机发布、NanoTrack 视差估深和末端复测都排除超近观测；闭爪前没有量程内的新测量时停止动作。
 
 `SERVO_MODE=legacy` 可启动旧的检测服务和执行器，原有 `servo_node.py` 分步命令仍可使用。MuJoCo 使用下文独立命令和 ROS 域。
+
+### 橙球双目 RGB 末段逼近
+
+在橙球流程中加 `--mono-terminal` 可试用双目 RGB 末段逼近。预抓取位采集同步左右目图像建立尺度参考，随后用两目的轮廓尺度估计深度，并结合两目轮廓中心对中，由 MoveIt 以最多 6 mm 的指令步长逼近，沿用规划的抓取朝向。相对位置误差达到 5 mm 以内时报告模型对中结果。该结果只用于逼近，实际闭爪需要实测指垫区域。
+
+`grasp_region.py` 从标准输入读取同一坐标系、同一长度单位的 JSON。字段包括两侧指垫各四个实测角点 `pads`、球心 `center`、半径 `radius` 和各边界余量的测量误差上界 `uncertainty`。角点依次为近端底角、远端底角、远端顶角、近端顶角。误差字段为 `length_low`、`length_high`、`height_low`、`height_high`、`left_clearance` 和 `right_clearance`。程序输出各边界的余量，以及 `inside`、`outside` 或 `undetermined`。真机路径仍需接入实测角点和误差上界。
+
+### B601-DM 夹爪力矩
+
+常规抓取和位置保持使用 **±0.30 N·m** 的电机指令力矩上限。驱动在软件中计算并限幅力矩，再以零位置和速度增益发送 MIT 指令。抓取程序使用 **0.25 N·m** 的反馈力矩阈值，结合位置变化判断堵转。
+
+2026-12-08 真机夹持测试中，夹爪在 **−1.517 rad** 检测到堵转，闭合结束时的电机反馈为 **+0.295 N·m**。随后释放到 **−4.402 rad**，到位时的电机反馈为 **−0.359 N·m**。这两个数值是动作结束时的反馈读数。**0.30 N·m** 上限约束发送给电机的指令，夹指载荷和瞬态峰值尚未测量。
+
+### 夹爪编码器圈数偏移排查记录
+
+2026-12-08，B601-DM 在抓取中正常张开，闭爪时却没有到位。夹爪反馈从约 `−3.770 rad` 变为 `+2.512 rad`，差值约为一整圈（`2π rad`），画面中的夹爪仍然张开。同一轮排查中，第 5、6 轴和夹爪还曾同时丢失 CAN 反馈，恢复反馈后曾报告 `status_code=0`。驱动的使能服务在控制循环已运行时可能返回成功，实际使能状态以电机反馈的 `status_code=1` 为准。
+
+后续在标准观察位完成了闭合。先确认夹爪已使能并能沿闭合方向小步移动，再用位置／速度模式把原闭合参考 `−0.020 rad` 加一整圈，得到该次测试的目标 `+6.263 rad`。以低速分步推进，持续检查 CAN 反馈、位移和扭矩。最终读数为 `+6.242 rad`，折回原标定坐标约为 `−0.042 rad`，腕部画面也确认两指合拢。观察位闭合成功说明六轴回零并非闭爪条件。驱动的 `safe_home` 会在执行六轴回零轨迹之前另行发送闭爪命令。
+
+早期小幅测试每轮只取一帧 CAN 反馈，读取速度低于反馈产生速度，测得的约 `0.011 rad` 可能来自队列中的旧帧。判断到位时，应排空接收队列，取最新的有效反馈，并与画面核对。
+
+一整圈补偿仅在这次诊断闭合中使用。失能和圈数跳变的触发原因仍未确认，正常抓取仍使用[原夹爪标定](../../calibration/results/gripper_width.yaml)。遇到类似读数时，先结合实际开口和失能前后的反馈核对角度基准。
+
+`--find-ball --execute` 遇到电机失能时，会在驱动空闲后请求重新使能，逐一核对六轴和夹爪的实际状态。恢复后优先检查当前位置能否作为观察位，等六轴稳定并确认新画面中的球和桌面有可靠双目深度，再重新规划。不满足条件时切回标准观察位搜索。默认不限制恢复次数。`--recover-retries 0` 关闭自动恢复。反馈不可用、驱动不空闲、电机报告故障或重新使能后未获得确认时停止。此流程需要使用会实际重新使能电机的驱动版本。
+
+自动抓球的两段逼近都在每步移动前核对 NanoTrack 与同一同步帧的左右目橙球检测。跟踪框漂移、目标出画或左右目视差不一致时，机械臂停在当前位置，用新帧重新运行 FastSAM。重新选中球并验证双目深度后才重建跟踪器并继续，连续三次找回失败时结束本次抓取。
 
 ## ROS 2 + MuJoCo 仿真
 

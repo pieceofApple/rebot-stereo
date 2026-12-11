@@ -14,6 +14,7 @@ import argparse
 import json
 import threading
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -28,6 +29,9 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
+from rs_jaw_axis import (
+    axis_point_at_depth, jaw_axis_optical, jaw_axis_pixels, project_axis_point, stereo_target_view,
+)
 
 W, H = 640, 360
 PANELS = ("rgb", "right", "seg", "depth", "sdepth", "hggd")
@@ -186,8 +190,8 @@ camera.onpointerup = async e => {
 };
 </script>"""))
         self.lock = threading.Lock()
-        self.jpeg = {k: None for k in PANELS}
-        self.seq = {k: 0 for k in PANELS}
+        self.jpeg = dict.fromkeys(PANELS)
+        self.seq = dict.fromkeys(PANELS, 0)
         self.detect = threading.Event()
         self.running = True
 
@@ -247,7 +251,7 @@ camera.onpointerup = async e => {
                     name = "rgb"
                 elif self.path.startswith("/s/"):
                     name = self.path[3:].split("?")[0]
-                    if name not in PANELS:
+                    if name not in outer.jpeg:
                         self.send_error(404)
                         return
                 else:
@@ -367,6 +371,48 @@ def draw_tool_axis(img, Re, te, R, tv, K, baseline=0.0, length=0.20):
                     0.5, (0, 255, 0), 1, cv2.LINE_AA)
 
 
+def draw_rs_jaw_centerline(img, *, right=False):
+    rear, tip = jaw_axis_pixels(img.shape, right=right)
+    origin = tuple(np.rint(tip).astype(int))
+    finish = tuple(np.rint(tip + tip - rear).astype(int))
+    green = (0, 255, 0)
+    cv2.arrowedLine(img, origin, finish, green, 3, cv2.LINE_AA, tipLength=0.12)
+    cv2.circle(img, origin, 6, green, -1, cv2.LINE_AA)
+    cv2.putText(img, "JAW CENTER / OPEN REF", (origin[0] + 8, origin[1] + 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, green, 1, cv2.LINE_AA)
+
+
+def draw_rs_motion(img, tip, delta, intrinsics, *, baseline=0., right=False, preview=False):
+    if tip is None or delta is None or intrinsics is None:
+        return
+    points = np.array([tip, tip + delta]) - [baseline, 0., 0.]
+    if np.any(points[:, 2] <= 0.03):
+        return
+    pixels = points @ intrinsics.T
+    pixels = pixels[:, :2] / pixels[:, 2, None]
+    _, origin = jaw_axis_pixels(img.shape, right=right)
+    end = origin + pixels[1] - pixels[0]
+    start, finish = (tuple(np.rint(point).astype(int)) for point in (origin, end))
+    color = (0, 180, 255) if preview else (255, 230, 40)
+    image_delta = end - origin
+    pixel_length = np.linalg.norm(image_delta)
+    if 0.5 <= pixel_length < 75:
+        direction = image_delta / pixel_length
+        for distance in np.arange(pixel_length + 5, 75, 10):
+            dash_start = tuple(np.rint(origin + direction * distance).astype(int))
+            dash_end = tuple(np.rint(origin + direction * min(distance + 5, 75)).astype(int))
+            cv2.line(img, dash_start, dash_end, color, 2, cv2.LINE_AA)
+    visible, a, b = cv2.clipLine((0, 0, img.shape[1], img.shape[0]), start, finish)
+    if visible and a != b:
+        cv2.arrowedLine(img, a, b, color, 2, cv2.LINE_AA, tipLength=0.25)
+    cv2.circle(img, start, 6, (0, 255, 0), -1, cv2.LINE_AA)
+    label = "ALIGN PREVIEW" if preview else "STEP"
+    cv2.putText(img, f"{label} {np.linalg.norm(delta)*1000:.1f} mm / Z {delta[2]*1000:+.1f} mm",
+                (12, img.shape[0] - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+    cv2.putText(img, "Solid: step   Dashed: direction", (12, img.shape[0] - 36),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+
 def pick_red_cap(img):
     """Return (u, v, bbox) of the pen's red cap (apple is more orange)."""
     b, g, r = (img[:, :, 0].astype(int), img[:, :, 1].astype(int),
@@ -393,9 +439,14 @@ def pick_red_cap(img):
 
 
 class View(Node):
-    def __init__(self, hardware=False):
+    def __init__(self, hardware=False, rs_overlay=False):
         super().__init__("hardware_grasp_monitor" if hardware else "grasp_web_view")
         self.hardware = hardware
+        self.rs_handeye = None
+        if rs_overlay:
+            calibration = Path(__file__).parent / "strategies/rs_orange_pick/handeye.json"
+            self.rs_handeye = np.asarray(json.loads(calibration.read_text())["T"])
+        self.right_info = None
         self.hardware_seg = self.hardware_hggd = None
         self.direction = None
         self.direction_stamp = 0.0
@@ -433,6 +484,10 @@ class View(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(CameraInfo, stereo + "/left/camera_info", self._i,
                                  qos_profile_sensor_data)
+        if rs_overlay:
+            self.create_subscription(CameraInfo, stereo + "/right/camera_info",
+                                     lambda msg: setattr(self, "right_info", msg),
+                                     qos_profile_sensor_data)
         self.create_subscription(String, "/rebot_stereo_grasp/debug", self._dbg, 10)
         self.create_subscription(PoseStamped, "/rebot_stereo_grasp/grasp_pose",
                                  self._gp, 10)
@@ -620,7 +675,10 @@ class View(Node):
             rgb = self.rgb.copy()
         h, w = rgb.shape[:2]
         R, tv = self._tf("base_link", self.camera_frame)
-        Re, te = self._tf("base_link", "end_link")
+        Re, te = self._tf("base_link", "gripper_end" if self.rs_handeye is not None else "end_link")
+        if self.rs_handeye is not None and Re is not None:
+            R = Re @ self.rs_handeye[:3, :3]
+            tv = te + Re @ self.rs_handeye[:3, 3]
         K = None
         if self.info is not None:
             K = np.asarray(self.info.k, float).reshape(3, 3)
@@ -668,11 +726,51 @@ class View(Node):
         # ---- RGB panel ----
         img = rgb.copy()
         draw_base_grid(img, R, tv, K)
-        draw_tool_axis(img, Re, te, R, tv, K)
-        active = self.direction if time.monotonic() - self.direction_stamp < 10. else None
+        active = self.direction if time.monotonic() - self.direction_stamp < 2. else None
         p0, p1 = (active or (None, None)) if self.hardware else (te, self.target_base)
         draw = draw_hardware_direction if self.hardware else draw_motion_line
-        draw(img, p0, p1, R, tv, K)
+        if self.rs_handeye is None:
+            draw_tool_axis(img, Re, te, R, tv, K)
+            draw(img, p0, p1, R, tv, K)
+        else:
+            draw_rs_jaw_centerline(img)
+        motion_tip, motion_delta = None, None
+        axis_target = None
+        preview = False
+        if self.rs_handeye is not None and K is not None and self.right_info is not None:
+            projection = np.asarray(self.right_info.p).reshape(3, 4)
+            stereo_baseline = -projection[0, 3] / projection[0, 0]
+            motion_tip, axis = jaw_axis_optical(K, stereo_baseline, img.shape)
+            if active is not None and Re is not None:
+                motion_delta = R.T @ (p1 - p0)
+            if self.track is not None and self.track_r is not None and abs(self.track_ts - self.track_r_ts) < 0.2:
+                x, y, w_box, h_box = self.track
+                rx, ry, rw, rh = self.track_r
+                u, v = x + w_box / 2, y + h_box / 2
+                disparity = u - (rx + rw / 2)
+                if disparity > 2 and abs(v - (ry + rh / 2)) < 0.35 * min(h_box, rh):
+                    depth = K[0, 0] * stereo_baseline / disparity
+                    if 0.177 <= depth <= 0.65:
+                        axis_target = axis_point_at_depth(motion_tip, axis, depth)
+                        aim_px = project_axis_point(axis_target, K)
+                        try:
+                            view_px = stereo_target_view(aim_px, disparity, depth, img.shape, img.shape,
+                                                        self.track, self.track_r)
+                        except RuntimeError:
+                            view_px = aim_px
+                        steering_to_view = not np.allclose(aim_px, view_px)
+                        if steering_to_view:
+                            axis_target = np.linalg.solve(K, [*view_px, 1.]) * depth
+                        aim = tuple(np.rint(project_axis_point(axis_target, K)).astype(int))
+                        cv2.drawMarker(img, aim, (255, 255, 255), cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
+                        if active is None:
+                            offset = np.linalg.solve(K, [u, v, 1.]) * depth - motion_tip
+                            lateral = offset - (offset @ axis) * axis
+                            if steering_to_view:
+                                lateral = np.linalg.solve(K, [u - view_px[0], v - view_px[1], 0.]) * depth
+                            motion_delta = lateral * min(0.70, 0.010 / max(np.linalg.norm(lateral), 1e-9))
+                            preview = True
+            draw_rs_motion(img, motion_tip, motion_delta, K, preview=preview)
         if self.track is not None:
             tx, ty, tw, th = [int(v) for v in self.track]
             cv2.rectangle(img, (tx, ty), (tx+tw, ty+th), (0, 255, 255), 2)
@@ -691,7 +789,7 @@ class View(Node):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 255), 1, cv2.LINE_AA)
         if cap is not None:
             cv2.circle(img, (int(cap[0]), int(cap[1])), 9, (0, 255, 0), 2)
-        if self.grasp_base is not None and K is not None and R is not None:
+        if not self.hardware and self.grasp_base is not None and K is not None and R is not None:
             gp = self._project(self.grasp_base, R, tv, K)
             if gp is not None:
                 cv2.drawMarker(img, gp, (0, 200, 255), cv2.MARKER_DIAMOND, 22, 2)
@@ -755,8 +853,21 @@ class View(Node):
         if self.right is not None:
             rimg = self.right.copy()
             draw_base_grid(rimg, R, tv, K, baseline=0.05996)
-            draw_tool_axis(rimg, Re, te, R, tv, K, baseline=0.05996)
-            draw(rimg, p0, p1, R, tv, K, baseline=0.05996)
+            right_k, baseline = K, 0.05996
+            if self.right_info is not None:
+                projection = np.asarray(self.right_info.p).reshape(3, 4)
+                right_k = projection[:, :3]
+                baseline = -projection[0, 3] / projection[0, 0]
+            if self.rs_handeye is None:
+                draw_tool_axis(rimg, Re, te, R, tv, right_k, baseline=baseline)
+                draw(rimg, p0, p1, R, tv, right_k, baseline=baseline)
+            else:
+                draw_rs_jaw_centerline(rimg, right=True)
+                if axis_target is not None and right_k is not None:
+                    aim = tuple(np.rint(project_axis_point(axis_target, right_k, baseline)).astype(int))
+                    cv2.drawMarker(rimg, aim, (255, 255, 255), cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
+                draw_rs_motion(rimg, motion_tip, motion_delta, right_k,
+                               baseline=baseline, right=True, preview=preview)
             if self.track_r is not None:
                 tx, ty, tw, th = [int(v) for v in self.track_r]
                 cv2.rectangle(rimg, (tx, ty), (tx+tw, ty+th), (0, 255, 255), 2)
@@ -847,12 +958,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hardware", action="store_true", help="Read-only real-arm monitor")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--rs-overlay", action="store_true", help="Show RS gripper axis in both eyes")
     args, ros_args = parser.parse_known_args()
     cv2.setNumThreads(2)
     rclpy.init(args=ros_args)
     SERVER = Server(args.port, hardware=args.hardware)
     SERVER.start()
-    n = View(hardware=args.hardware)
+    n = View(hardware=args.hardware, rs_overlay=args.rs_overlay)
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:

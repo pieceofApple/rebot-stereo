@@ -75,8 +75,21 @@ class StereoApproach:
         Rd = np.eye(3) + np.sin(step) * K + (1.0 - np.cos(step)) * (K @ K)
         return self._quat_from_R(Rd @ R), ang
 
+    def _update_stereo_track(self, left, right, params, verify):
+        ok, left_box = left.update(self.rgb)
+        right_ok, right_box = right.update(self.right)
+        if verify is not None:
+            left_box, right_box, frame = verify(left_box if ok else None, right_box if right_ok else None)
+            if frame is not None:
+                left = cv2.TrackerNano_create(params)
+                right = cv2.TrackerNano_create(params)
+                left.init(frame.rgb, frame.bbox)
+                right.init(frame.right, right_box)
+            ok = right_ok = True
+        return left, right, ok, left_box, right_ok, right_box
+
     def align_dist(self, bbox, stop_dist=0.05, tol=0.008, max_iter=30,
-                   hold=120.0, init_frame=None, right_bbox=None):
+                   hold=120.0, init_frame=None, right_bbox=None, init_right_frame=None, verify_target=None):
         """Drive the object onto the gripper tool axis and `stop_dist` ahead of
         the fingertip.  Offset = v - axis*stop_dist, applied via MoveIt2."""
         for _ in range(60):
@@ -97,15 +110,14 @@ class StereoApproach:
         tr_r = cv2.TrackerNano_create(pr)
         if right_bbox is None:
             right_bbox = (int(bbox[0] - d0), bbox[1], bbox[2], bbox[3])
-        tr_r.init(self.right, right_bbox)
+        tr_r.init(self.right if init_right_frame is None else init_right_frame, right_bbox)
         print("ALIGN init bbox=%s target %.2fm on axis" % (str(bbox), stop_dist))
         zs = []
         fails = 0
         reached = False
         for it in range(max_iter):
             self.spin(0.05)
-            ok, bbl = tr.update(self.rgb)
-            okr, bbr = tr_r.update(self.right)
+            tr, tr_r, ok, bbl, okr, bbr = self._update_stereo_track(tr, tr_r, pr, verify_target)
             x, y, bw, bh = bbl
             xr, yr, wr, hr = bbr
             try:
@@ -133,9 +145,10 @@ class StereoApproach:
                 if vals.size < 20:
                     print("it%d no depth" % it); continue
                 z = float(np.median(vals))
-            zs.append(z)
-            if len(zs) > 3: zs.pop(0)
-            z = float(np.median(zs))
+            if verify_target is None:
+                zs.append(z)
+                if len(zs) > 3: zs.pop(0)
+                z = float(np.median(zs))
             Pcam = np.array([(u - cx) / fx * z, (v - cy) / self.K[1, 1] * z, z])
             R, t, quat = self.end_pose()
             Pbase = R @ (self.camera_rotation @ Pcam + self.camera_translation) + t
@@ -158,7 +171,7 @@ class StereoApproach:
             step = min(dnorm, 0.03 if dnorm > 0.06 else (0.012 if dnorm > 0.02 else 0.006))
             tgt = t + delta / dnorm * step
             r = float(np.hypot(tgt[0], tgt[1]))
-            if r > 0.56 or r < 0.10 or tgt[2] < 0.03 or tgt[2] > 0.60:
+            if r > 0.56 or r < 0.10 or tgt[2] < 0.015 or tgt[2] > 0.60:
                 print("UNREACHABLE target base=%s r=%.2f -> stop" % (np.round(tgt, 3).tolist(), r))
                 break
             if not self.move_pose(tgt, quat_cmd):
@@ -186,7 +199,7 @@ class StereoApproach:
         return reached
 
     def approach_dist(self, bbox, stop_dist=0.10, max_iter=40, hold=90.0,
-                      init_frame=None, right_bbox=None):
+                      init_frame=None, right_bbox=None, init_right_frame=None, verify_target=None, depth_step=None):
         """Move straight along the gripper-axis-origin -> object line until the
         fingertip is `stop_dist` from the object.  No absolute IK target: each
         step is an offset from the current pose, turned into a MoveIt2 target."""
@@ -208,15 +221,17 @@ class StereoApproach:
         tr_r = cv2.TrackerNano_create(pr)
         if right_bbox is None:
             right_bbox = (int(bbox[0] - d0), bbox[1], bbox[2], bbox[3])
-        tr_r.init(self.right, right_bbox)
-        print("APPROACH init bbox=%s stop=%.2fm" % (str(bbox), stop_dist))
+        tr_r.init(self.right if init_right_frame is None else init_right_frame, right_bbox)
+        if depth_step is None:
+            print("APPROACH init bbox=%s stop=%.2fm" % (str(bbox), stop_dist))
+        else:
+            print(f"APPROACH init bbox={bbox} with optical-depth feedback")
         zs = []
         fails = 0
         reached = False
         for it in range(max_iter):
             self.spin(0.05)
-            ok, bbl = tr.update(self.rgb)
-            okr, bbr = tr_r.update(self.right)
+            tr, tr_r, ok, bbl, okr, bbr = self._update_stereo_track(tr, tr_r, pr, verify_target)
             x, y, bw, bh = bbl
             xr, yr, wr, hr = bbr
             try:
@@ -231,6 +246,8 @@ class StereoApproach:
             dx = u - (xr + wr / 2.0)
             dy = v - (yr + hr / 2.0)
             consistent = okr and abs(dy) < 0.4 * max(bh, 1) and abs(bw - wr) < 0.5 * max(bw, wr)
+            if depth_step is not None and (not consistent or dx <= 2):
+                raise RuntimeError("coarse approach requires consistent binocular tracking")
             if consistent and dx > 2:
                 z = fx * B / dx
                 if self.min_stereo_depth is not None and z < self.min_stereo_depth:
@@ -244,9 +261,14 @@ class StereoApproach:
                 if vals.size < 20:
                     print("it%d no depth" % it); continue
                 z = float(np.median(vals))
-            zs.append(z)
-            if len(zs) > 3: zs.pop(0)
-            z = float(np.median(zs))
+            if verify_target is None:
+                zs.append(z)
+                if len(zs) > 3: zs.pop(0)
+                z = float(np.median(zs))
+            if depth_step is not None:
+                if depth_step(z, bbl, bbr):
+                    return True
+                continue
             Pcam = np.array([(u - cx) / fx * z, (v - cy) / self.K[1, 1] * z, z])
             R, t, quat = self.end_pose()
             Pbase = R @ (self.camera_rotation @ Pcam + self.camera_translation) + t
@@ -271,7 +293,7 @@ class StereoApproach:
                 step = min(dist - stop_dist, 0.04 if dist > 0.20 else 0.02)
                 tgt = t + vec / dist * step
             r = float(np.hypot(tgt[0], tgt[1]))
-            if r > 0.56 or r < 0.10 or tgt[2] < 0.05 or tgt[2] > 0.60:
+            if r > 0.56 or r < 0.10 or tgt[2] < 0.015 or tgt[2] > 0.60:
                 print("UNREACHABLE target base=%s r=%.2f -> stop" % (np.round(tgt, 3).tolist(), r))
                 break
             if not self.move_pose(tgt, quat_cmd):

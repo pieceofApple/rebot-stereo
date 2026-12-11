@@ -62,10 +62,11 @@ def _fmt(v) -> str:
 
 class GraspExecutor(Node):
     def __init__(self, *, embedded=False, parameter_overrides=None, measure_end=None,
-                 motion_guard=None, trajectory_guard=None, on_motion=None) -> None:
+                 motion_guard=None, trajectory_guard=None, on_motion=None, terminal_approach=None) -> None:
         super().__init__("grasp_executor", parameter_overrides=parameter_overrides)
         self._embedded = embedded
         self._measure_end = measure_end
+        self._terminal_approach = terminal_approach
         self._motion_guard = motion_guard
         self._trajectory_guard = trajectory_guard
         self._on_motion = on_motion
@@ -770,13 +771,21 @@ class GraspExecutor(Node):
             offset = self._measured_refinement(
                 frames["pre"], offset, "PRE_GRASP_VISUAL", float(self._p("approach_duration"))
             )
-        advance = frames["end"].copy()
-        advance[:3, 3] += offset
-        self._checked_terminal_move(advance, float(self._p("approach_duration")), "APPROACH")
-        if visual_feedback:
-            offset = self._measured_refinement(
-                frames["end"], offset, "BEFORE_CLOSE_VISUAL", float(self._p("approach_duration"))
+        if self._terminal_approach is not None and not self._p("dry_run"):
+            duration = float(self._p("approach_duration"))
+            reached = self._terminal_approach(
+                lambda target: self._checked_terminal_move(target, duration, "RGB_APPROACH"),
+                frames["end"][:3, :3],
             )
+            offset = reached[:3, 3] - frames["end"][:3, 3]
+        else:
+            advance = frames["end"].copy()
+            advance[:3, 3] += offset
+            self._checked_terminal_move(advance, float(self._p("approach_duration")), "APPROACH")
+            if visual_feedback:
+                offset = self._measured_refinement(
+                    frames["end"], offset, "BEFORE_CLOSE_VISUAL", float(self._p("approach_duration"))
+                )
 
         close_result = None
         mode = str(self._p("gripper_close_mode")).lower()

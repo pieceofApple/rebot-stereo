@@ -76,35 +76,61 @@ from visual_approach import L_TIP, R_EC, T_EC, StereoApproach
 # safe joint limits (from operator), rad
 SAFE_LIMITS = [(-2.5307, 2.5307), (-2.9671, 0.05), (-3.1416, 0.05),
                (-1.3963, 1.5708), (-1.5708, 1.5708), (-1.80, 1.80)]
+RS_URDF = (Path(__file__).resolve().parents[2] /
+           "ros2_ws/third_party/reBotArmController_ROS2/src/rebotarm_bringup/"
+           "description/RS/urdf/ReBot_Arm_RS.urdf")
+
+
+def urdf_arm_limits(path):
+    from xml.etree import ElementTree
+
+    joints = {joint.attrib["name"]: joint for joint in ElementTree.parse(path).getroot().findall("joint")}
+    limits = []
+    for index in range(1, 7):
+        name = f"joint{index}"
+        limit = joints[name].find("limit")
+        bounds = float(limit.attrib["lower"]), float(limit.attrib["upper"])
+        if not np.isfinite(bounds).all() or bounds[0] >= bounds[1]:
+            raise ValueError(f"invalid URDF position limits for {name}")
+        limits.append(bounds)
+    return limits
+
+
 MODEL = str(Path(__file__).resolve().parents[2] / "yolo" / "FastSAM-s.pt")
 
 
 class Servo(StereoApproach, Node):
-    def __init__(self, stereo_prefix="/stereo", track_prefix="/servo"):
+    def __init__(self, stereo_prefix="/stereo", track_prefix="/servo", *, stereo_qos=qos_profile_sensor_data, arm_model="dm"):
         super().__init__("servo")
+        rs = arm_model == "rs"
+        self.arm_namespace = "/rebotarm_rs" if rs else "/rebotarm"
+        self.end_frame = "gripper_end" if rs else "end_link"
+        self.joint_limits = urdf_arm_limits(RS_URDF) if rs else SAFE_LIMITS
+        self.enabled_status = 2 if rs else 1
+        self.motion_scaling = (0.04, 0.04) if rs else (0.30, 0.25)
         self.rgb = self.sd = self.K = None
-        self.create_subscription(Image, stereo_prefix + "/left/image_raw", self._rgb, qos_profile_sensor_data)
-        self.create_subscription(Image, stereo_prefix + "/depth_stereo", self._sd, qos_profile_sensor_data)
+        self.create_subscription(Image, stereo_prefix + "/left/image_raw", self._rgb, stereo_qos)
+        self.create_subscription(Image, stereo_prefix + "/depth_stereo", self._sd, stereo_qos)
         self.right = None
-        self.create_subscription(Image, stereo_prefix + "/right/image_raw", self._right, qos_profile_sensor_data)
-        self.create_subscription(CameraInfo, stereo_prefix + "/left/camera_info", self._k, qos_profile_sensor_data)
+        self.create_subscription(Image, stereo_prefix + "/right/image_raw", self._right, stereo_qos)
+        self.create_subscription(CameraInfo, stereo_prefix + "/left/camera_info", self._k, stereo_qos)
         self.buf = Buffer(); TransformListener(self.buf, self)
-        self.move = ActionClient(self, MoveToPose, "/rebotarm/move_to_pose")
-        self.ik_cli = self.create_client(MoveToPoseIK, "/rebotarm/move_to_pose_ik")
+        self.move = ActionClient(self, MoveToPose, self.arm_namespace + "/move_to_pose")
+        self.ik_cli = self.create_client(MoveToPoseIK, self.arm_namespace + "/move_to_pose_ik")
         self.mg = ActionClient(self, MoveGroup, "/move_action")
         self.etraj = ActionClient(self, ExecuteTrajectory, "/execute_trajectory")
         self.motor = {}
         for _i in range(1, 7):
             self.create_subscription(
-                JointMotorState, "/rebotarm/joints/joint%d/state" % _i,
+                JointMotorState, self.arm_namespace + "/joints/joint%d/state" % _i,
                 lambda m, i=_i: self._motor_state(m, i),
                 qos_profile_sensor_data)
-        self.jarm = ActionClient(self, FollowJointTrajectory, "/rebotarm/follow_joint_trajectory")
+        self.jarm = ActionClient(self, FollowJointTrajectory, self.arm_namespace + "/follow_joint_trajectory")
         self.q = None
         self.track_pub = self.create_publisher(String, track_prefix + "/track", 10)
         self.trackr_pub = self.create_publisher(String, track_prefix + "/track_r", 10)
-        self.create_subscription(JointState, "/rebotarm/joint_states", self._js, qos_profile_sensor_data)
-        self.grip = ActionClient(self, GripperCommand, "/rebotarm/gripper/command")
+        self.create_subscription(JointState, self.arm_namespace + "/joint_states", self._js, qos_profile_sensor_data)
+        self.grip = ActionClient(self, GripperCommand, self.arm_namespace + "/gripper/command")
         self.model = None
 
     def _motor_state(self, msg, index):
@@ -134,7 +160,7 @@ class Servo(StereoApproach, Node):
     def end_pose(self):
         for _ in range(30):
             try:
-                tr = self.buf.lookup_transform("base_link", "end_link", rclpy.time.Time(), timeout=RD(seconds=0.2))
+                tr = self.buf.lookup_transform("base_link", self.end_frame, rclpy.time.Time(), timeout=RD(seconds=0.2))
                 q = tr.transform.rotation; t = tr.transform.translation
                 x, y, z, w = q.x, q.y, q.z, q.w
                 R = np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
@@ -143,9 +169,9 @@ class Servo(StereoApproach, Node):
                 return R, np.array([t.x, t.y, t.z]), (x, y, z, w)
             except Exception:
                 self.spin(0.1)
-        raise RuntimeError("no TF base->end_link")
+        raise RuntimeError(f"no TF base_link -> {self.end_frame}")
 
-    def segment(self, img=None):
+    def segment(self, img=None, *, masks_only=False):
         """Run FastSAM on a *frozen* frame.
 
         FastSAM on CPU takes seconds; if we segment the live self.rgb, the
@@ -154,7 +180,7 @@ class Servo(StereoApproach, Node):
         """
         img = self.rgb if img is None else img
         print("dbg rgb=%s sd=%s K=%s"%(None if img is None else img.shape, None if self.sd is None else self.sd.shape, self.K is not None))
-        if img is None or self.sd is None or self.K is None:
+        if img is None or (not masks_only and (self.sd is None or self.K is None)):
             return []
         if self.model is None:
             from ultralytics import FastSAM
@@ -165,6 +191,8 @@ class Servo(StereoApproach, Node):
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
         h, w = img.shape[:2]
         self.masks = masks
+        if masks_only:
+            return masks
         out = []
         for i in range(len(boxes)):
             x1, y1, x2, y2 = [int(v) for v in boxes[i][:4]]
@@ -228,7 +256,7 @@ class Servo(StereoApproach, Node):
         if len(self.motor) < 6:
             print("motor status incomplete (%d/6) -> refuse to move" % len(self.motor))
             return False
-        bad = {i: c for i, (c, _t) in self.motor.items() if c not in (0, 1)}
+        bad = {i: c for i, (c, _t) in self.motor.items() if c not in ((0, 1) if self.enabled_status == 1 else (2,))}
         if bad:
             print("MOTOR PROTECT status=%s -> refuse to move" % bad)
             return False
@@ -240,7 +268,7 @@ class Servo(StereoApproach, Node):
         return True
 
     def in_limits(self, q):
-        for i, (lo, hi) in enumerate(SAFE_LIMITS):
+        for i, (lo, hi) in enumerate(self.joint_limits):
             if q[i] < lo - 1e-3 or q[i] > hi + 1e-3:
                 return False, i
         return True, -1
@@ -265,14 +293,13 @@ class Servo(StereoApproach, Node):
         req.group_name = "arm"
         req.num_planning_attempts = 3
         req.allowed_planning_time = 2.0
-        req.max_velocity_scaling_factor = 0.3
-        req.max_acceleration_scaling_factor = 0.25
+        req.max_velocity_scaling_factor, req.max_acceleration_scaling_factor = self.motion_scaling
         req.start_state.is_diff = True
 
         con = Constraints()
         pc = PositionConstraint()
         pc.header.frame_id = "base_link"
-        pc.link_name = "end_link"
+        pc.link_name = self.end_frame
         bv = BoundingVolume()
         sp = SolidPrimitive()
         sp.type = SolidPrimitive.SPHERE
@@ -288,7 +315,7 @@ class Servo(StereoApproach, Node):
 
         oc = OrientationConstraint()
         oc.header.frame_id = "base_link"
-        oc.link_name = "end_link"
+        oc.link_name = self.end_frame
         oc.orientation.x = float(quat[0])
         oc.orientation.y = float(quat[1])
         oc.orientation.z = float(quat[2])
@@ -304,7 +331,7 @@ class Servo(StereoApproach, Node):
         # otherwise plan+execute in one shot (fewer stop-and-go pauses).
         precheck = validate_plan
         if self.q is not None:
-            for i, (lo, hi) in enumerate(SAFE_LIMITS):
+            for i, (lo, hi) in enumerate(self.joint_limits):
                 if min(self.q[i] - lo, hi - self.q[i]) < 0.15:
                     precheck = True
                     break
@@ -346,7 +373,7 @@ class Servo(StereoApproach, Node):
                     continue
                 ji = int(name[5:]) - 1
                 if 0 <= ji < 6:
-                    lo, hi = SAFE_LIMITS[ji]
+                    lo, hi = self.joint_limits[ji]
                     if val < lo - 1e-3 or val > hi + 1e-3:
                         print("PLAN violates joint%d limit (%.3f)" % (ji + 1, val))
                         return False
@@ -358,7 +385,7 @@ class Servo(StereoApproach, Node):
                 ji = int(name[5:]) - 1
                 if not (0 <= ji < 6):
                     continue
-                lo, hi = SAFE_LIMITS[ji]
+                lo, hi = self.joint_limits[ji]
                 near_hi = hi - val < 0.025 and val > qcur[ji] + 0.005
                 near_lo = val - lo < 0.025 and val < qcur[ji] - 0.005
                 if near_hi or near_lo:

@@ -33,6 +33,7 @@ class WristFrame:
     depth: np.ndarray
     intrinsics: np.ndarray
     header: object
+    right: np.ndarray | None = None
 
 
 def lifted_features(keypoints, depth, intrinsics):
@@ -96,3 +97,51 @@ class WristTargetReference:
         observed = end_in_base.copy()
         observed[:3, 3] = np.median(end_estimates[inliers], axis=0)
         return observed
+
+class MaskedTextureReference:
+    """Track target position and relative depth at fixed camera orientation."""
+
+    def __init__(self, image, mask, center, intrinsics):
+        self.detector = cv2.SIFT_create(nfeatures=1200, contrastThreshold=0.015)
+        self.matcher = cv2.BFMatcher(cv2.NORM_L2)
+        interior = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
+        keys, self.descriptors = self.detector.detectAndCompute(
+            cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), interior)
+        self.pixels = np.asarray([key.pt for key in keys], dtype=np.float32)
+        self.depth = center[2]
+        self.pixel = (intrinsics @ center)[:2] / self.depth
+
+    def center(self, image, box, intrinsics):
+        if self.descriptors is None or len(self.descriptors) < 6:
+            return None
+        x, y, width, height = box
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
+        mask[y:y + height, x:x + width] = 255
+        keys, descriptors = self.detector.detectAndCompute(
+            cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), mask)
+        if descriptors is None or len(descriptors) < 6:
+            return None
+        unique = {}
+        for pair in self.matcher.knnMatch(self.descriptors, descriptors, k=2):
+            if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                match = pair[0]
+                if match.trainIdx not in unique or match.distance < unique[match.trainIdx].distance:
+                    unique[match.trainIdx] = match
+        matches = list(unique.values())
+        if len(matches) < 6:
+            return None
+        source = self.pixels[[match.queryIdx for match in matches]]
+        target = np.float32([keys[match.trainIdx].pt for match in matches])
+        affine, inliers = cv2.estimateAffinePartial2D(
+            source, target, method=cv2.RANSAC, ransacReprojThreshold=2.0)
+        if affine is None or inliers.sum() < 6 or inliers.mean() < 0.6:
+            return None
+        if np.min(np.ptp(source[inliers.ravel().astype(bool)], axis=0)) < 8:
+            return None
+        scale = np.linalg.norm(affine[:, 0])
+        if not 0.7 <= scale <= 2.5:
+            return None
+        pixel = affine @ np.r_[self.pixel, 1.]
+        if not (x <= pixel[0] < x + width and y <= pixel[1] < y + height):
+            return None
+        return np.linalg.solve(intrinsics, np.r_[pixel, 1.]) * (self.depth / scale)
