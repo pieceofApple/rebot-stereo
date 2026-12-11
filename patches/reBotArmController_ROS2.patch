@@ -1,20 +1,18 @@
 diff --git a/src/rebotarm_bringup/config/rebotarm_hardware.yaml b/src/rebotarm_bringup/config/rebotarm_hardware.yaml
-index 159a143..d14b20a 100644
+index 159a143..65a336e 100644
 --- a/src/rebotarm_bringup/config/rebotarm_hardware.yaml
 +++ b/src/rebotarm_bringup/config/rebotarm_hardware.yaml
-@@ -14,7 +14,10 @@ models:
+@@ -14,7 +14,8 @@ models:
        urdf_path: package://rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
        end_effector_frame: end_link
        channel: /dev/ttyACM0
 -      rate: 500
-+      # 100 Hz keeps the ESP32 mcu-serial bridge (921600 baud) well within
-+      # its UART budget. 500 Hz saturated the link and it eventually stopped
-+      # replying until the bridge was power-cycled.
-+      rate: 100
++      # Leave bandwidth for replies and service traffic on the 1 Mbps DM bus.
++      rate: 250
        groups:
          arm:
            joints: [joint1, joint2, joint3, joint4, joint5, joint6]
-@@ -25,6 +28,8 @@ models:
+@@ -25,6 +26,8 @@ models:
            open: -5.0
            close: 0.0
        control:
@@ -23,6 +21,35 @@ index 159a143..d14b20a 100644
          arm_control_mode: posvel
          mit_kp: [120.0, 120.0, 120.0, 18.0, 18.0, 18.0]
          mit_kd: [8.0, 8.0, 8.0, 2.0, 2.0, 2.0]
+@@ -39,7 +42,8 @@ models:
+       urdf_path: package://rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf
+       end_effector_frame: gripper_end
+       channel: can0
+-      rate: 500
++      # Match the DM bus budget: 7 motors at 250 Hz leave room for replies.
++      rate: 250
+       groups:
+         arm:
+           joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+@@ -47,8 +51,17 @@ models:
+           joints: [gripper]
+       gripper:
+         position_limits:
+-          open: 5.0
++          open: 4.712
+           close: 0.0
++          max_command_torque: 0.45
++          hold_torque: 0.40
++          grasp_torque_increment: 0.10
++          hold_velocity: 0.05
++          max_step: 0.035
++          kp: 12.0
++          kd: 0.05
++          control_mode: position
++          force_deadband: 0.02
+       control:
+         arm_control_mode: mit
+         mit_kp: [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]
 diff --git a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf b/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
 index 22a3715..b867458 100644
 --- a/src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
@@ -95,6 +122,56 @@ index 3a6968c..9a02919 100644
 +  <disable_collisions link1="link2" link2="link4" reason="Never"/>
 +  <disable_collisions link1="link2" link2="link5" reason="Never"/>
  </robot>
+diff --git a/src/rebotarm_moveit_config/launch/hardware.launch.py b/src/rebotarm_moveit_config/launch/hardware.launch.py
+index 09023a5..82dce04 100644
+--- a/src/rebotarm_moveit_config/launch/hardware.launch.py
++++ b/src/rebotarm_moveit_config/launch/hardware.launch.py
+@@ -75,7 +75,7 @@ def _launch_setup(context, *args, **kwargs):
+     del args, kwargs
+     model = LaunchConfiguration("model").perform(context).strip().lower()
+     is_rs = model == "rs"
+-    arm_namespace = LaunchConfiguration("arm_namespace")
++    arm_namespace = LaunchConfiguration("arm_namespace").perform(context).strip("/")
+ 
+     moveit_config = (
+         MoveItConfigsBuilder("rebotarm", package_name="rebotarm_moveit_config")
+@@ -105,13 +105,17 @@ def _launch_setup(context, *args, **kwargs):
+     )
+     moveit_config = apply_rviz_urdf_compat(moveit_config)
+     moveit_params = moveit_parameters(moveit_config)
++    if arm_namespace != "rebotarm":
++        controllers = moveit_params["moveit_simple_controller_manager"]
++        controllers[arm_namespace] = controllers.pop("rebotarm")
++        controllers["controller_names"] = [arm_namespace]
+ 
+     move_group_node = Node(
+         package="moveit_ros_move_group",
+         executable="move_group",
+         output="screen",
+         parameters=[moveit_params],
+-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
++        remappings=[("/joint_states", f"/{arm_namespace}/joint_states")],
+     )
+ 
+     rviz_config = PathJoinSubstitution(
+@@ -129,7 +133,7 @@ def _launch_setup(context, *args, **kwargs):
+         arguments=["-d", rviz_config],
+         condition=IfCondition(LaunchConfiguration("use_rviz")),
+         parameters=[moveit_params],
+-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
++        remappings=[("/joint_states", f"/{arm_namespace}/joint_states")],
+     )
+ 
+     static_tf_node = Node(
+@@ -146,7 +150,7 @@ def _launch_setup(context, *args, **kwargs):
+         name="robot_state_publisher",
+         output="both",
+         parameters=[moveit_config.robot_description],
+-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
++        remappings=[("/joint_states", f"/{arm_namespace}/joint_states")],
+     )
+ 
+     return [
 diff --git a/src/rebotarm_moveit_config/launch/moveit_launch_common.py b/src/rebotarm_moveit_config/launch/moveit_launch_common.py
 index c5de156..53fe551 100644
 --- a/src/rebotarm_moveit_config/launch/moveit_launch_common.py
@@ -115,10 +192,107 @@ index c5de156..53fe551 100644
      if os.environ.get("ROS_DISTRO") == "humble":
          ompl["request_adapters"] = " ".join(
 diff --git a/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py b/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
-index c613496..3214b1f 100644
+index c613496..d5359be 100644
 --- a/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
 +++ b/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py
-@@ -82,6 +82,16 @@ class HardwareManager:
+@@ -11,6 +11,52 @@ from .conversions import fk_to_pose
+ from .hardware_config import resolve_hardware_config
+ 
+ _GRIPPER_GOAL_TOLERANCE_RAD = 0.12
++_RS_GRIPPER_POSITION_TOLERANCE_RAD = 0.03
++_RS_GRIPPER_SETTLE_S = 0.25
++_RS_GRIPPER_SETTLE_DRIFT_RAD = 0.008
++_RS_GRIPPER_OPEN_MAX_SPEED_RAD_S = 0.85
++_RS_GRIPPER_OPEN_APPROACH_GAIN = 3.0
++_RS_GRIPPER_OPEN_MIN_SPEED_RAD_S = 0.08
++_RS_GRIPPER_OPEN_MAX_BRAKE_NM = 0.20
++_RS_GRIPPER_OPEN_TIMEOUT_S = 10.0
++_DM_FEEDBACK_MAX_AGE_S = 0.20
++_DM_GRIPPER_MAX_COMMAND_TORQUE_NM = 0.30
++_RS_GRIPPER_MAX_COMMAND_TORQUE_NM = 0.50
++_GRIPPER_MAX_STEP_RAD = 0.30
++_GRIPPER_LIMIT_MARGIN_RAD = 0.02
++_GRIPPER_GUARD_WARMUP = 150
++
++
++def unwrap_gripper_position(raw, previous_raw, previous_unwrapped, lower, upper,
++                            max_step=_GRIPPER_MAX_STEP_RAD,
++                            margin=_GRIPPER_LIMIT_MARGIN_RAD):
++    """Return (unwrapped_position, fault) for one gripper feedback sample.
++
++    The rs-00 encoder can report one extra turn after the mechanism is pushed
++    past its travel, so a jump of roughly a full revolution is unwrapped by the
++    nearest multiple of 2*pi. Anything else larger than max_step is treated as
++    an encoder discontinuity. The unwrapped value is then checked against the
++    configured travel, so exceeding it latches a fault.
++    """
++    import math
++
++    if previous_raw is None or previous_unwrapped is None:
++        return float(raw), None
++    delta = float(raw) - float(previous_raw)
++    if abs(delta) > max_step:
++        turns = round(delta / (2.0 * math.pi))
++        candidate = delta - turns * 2.0 * math.pi
++        if abs(candidate) <= max_step:
++            delta = candidate
++        else:
++            return float(previous_unwrapped), (
++                f"encoder discontinuity {delta:+.3f} rad between control cycles")
++    unwrapped = float(previous_unwrapped) + delta
++    if unwrapped < lower - margin or unwrapped > upper + margin:
++        return unwrapped, (
++            f"measured gripper position {unwrapped:.3f} rad outside "
++            f"[{lower:.3f}, {upper:.3f}]")
++    return unwrapped, None
+ 
+ 
+ def _locked(method):
+@@ -77,11 +123,60 @@ class HardwareManager:
+         gripper_limits = hardware_data.get("gripper", {}).get("position_limits", {})
+         self.gripper_open_position = float(gripper_limits.get("open", 0.0))
+         self.gripper_close_position = float(gripper_limits.get("close", 0.0))
++        default_torque = _DM_GRIPPER_MAX_COMMAND_TORQUE_NM if self.model_name == "dm" else _RS_GRIPPER_MAX_COMMAND_TORQUE_NM
++        self._gripper_max_command_torque = float(
++            gripper_limits.get("max_command_torque", default_torque)
++        )
++        if not np.isfinite(self._gripper_max_command_torque) or self._gripper_max_command_torque <= 0.0:
++            raise ValueError("gripper max_command_torque must be finite and positive")
++        self._gripper_control_mode = str(gripper_limits.get("control_mode", "position")).lower()
++        if self.model_name != "dm":
++            self._gripper_kp = float(gripper_limits.get("kp", 12.0))
++            self._gripper_kd = float(gripper_limits.get("kd", 0.05))
++            self._gripper_hold_torque = float(gripper_limits.get("hold_torque", 1.0))
++            self._gripper_hold_velocity = float(gripper_limits.get("hold_velocity", 0.05))
++            self._gripper_max_step = float(gripper_limits.get("max_step", 0.035))
++        else:
++            self._gripper_kp = None
++            self._gripper_kd = None
++            self._gripper_hold_torque = float(gripper_limits.get("max_command_torque", _DM_GRIPPER_MAX_COMMAND_TORQUE_NM))
++            self._gripper_hold_velocity = 0.05
++            self._gripper_max_step = None
++        if self._gripper_control_mode not in ("position", "force"):
++            raise ValueError("gripper control_mode must be 'position' or 'force'")
++        self._gripper_force_deadband = float(gripper_limits.get("force_deadband", 0.02))
++        self._gripper_grasp_torque_increment = float(gripper_limits.get("grasp_torque_increment", 0.0))
++        if not np.isfinite(self._gripper_grasp_torque_increment) or self._gripper_grasp_torque_increment < 0:
++            raise ValueError("gripper grasp_torque_increment must be finite and nonnegative")
++        self._gripper_grasp_command: tuple[float, float] | None = None
++        self._gripper_last_raw: float | None = None
++        self._gripper_unwrapped: float | None = None
++        self._gripper_limit_fault: str | None = None
++        self._gripper_warmup = _GRIPPER_GUARD_WARMUP
++        # The gripper stays torque-free until an explicit target is commanded.
++        # A stale boot-time encoder sample must never drive the fingers.
++        self._gripper_active = False
++        self._rs_gripper_opening = False
++        self._rs_gripper_position_direction = None
++        self._rs_gripper_settle_start = None
+         self._configure_gripper_position_limits()
+         self._gripper_target_position: float | None = None
++        if self.has_gripper:
++            self._endpos_ctrl.gripper_output = self._send_limited_gripper_position
++
  
          self._gc_model = load_robot_model()
          self._gc_data = self._gc_model.createData()
@@ -135,7 +309,7 @@ index c613496..3214b1f 100644
          self._gc_compute_generalized_gravity = compute_generalized_gravity
          gc_runtime = runtime_config["gravity_compensation"]
          self._gravity_comp_kp = np.array(gc_runtime["kp"], dtype=np.float64)
-@@ -112,6 +122,10 @@ class HardwareManager:
+@@ -112,6 +207,10 @@ class HardwareManager:
      def joint_names(self) -> list[str]:
          return list(self._arm_group.joint_names)
  
@@ -146,7 +320,378 @@ index c613496..3214b1f 100644
      @property
      def gripper_joint_names(self) -> list[str]:
          if self.model_name == "dm":
-@@ -733,8 +747,15 @@ class HardwareManager:
+@@ -190,6 +289,7 @@ class HardwareManager:
+             self._robot.connect()
+             if self.has_gripper:
+                 self._gripper_target_position = self.get_gripper_state()[0]
++                self._endpos_ctrl.set_gripper_target(self._gripper_target_position)
+             self._start_endpos_loop()
+             self._connected = True
+             self._enabled = True
+@@ -261,6 +361,18 @@ class HardwareManager:
+         self._endpos_ctrl._q_target[:] = target
+         self._endpos_ctrl._qd_target[:] = 0.0
+ 
++    def clear_gripper_fault(self) -> None:
++        """Supervised recovery hook. Call only after the gripper is inspected."""
++        self._gripper_limit_fault = None
++        self._gripper_last_raw = None
++        self._gripper_unwrapped = None
++        self._gripper_warmup = _GRIPPER_GUARD_WARMUP
++        self._gripper_active = False
++        self._rs_gripper_opening = False
++        self._rs_gripper_position_direction = None
++        self._rs_gripper_settle_start = None
++        self._gripper_grasp_command = None
++
+     @_locked
+     def start_endpos_control(self) -> None:
+         if self._gravity_comp_active:
+@@ -277,8 +389,67 @@ class HardwareManager:
+         self._enabled = True
+         self.set_state_machine("IDLE")
+ 
++    @_locked
+     def enable(self) -> None:
+         self.start_endpos_control()
++        if self.model_name != "dm":
++            return
++
++        from motorbridge import Mode
++
++        names = self.joint_names + ([self._gripper_name] if self.has_gripper else [])
++        self._robot_get_state(request_feedback=False)
++        disabled = {}
++        for name in names:
++            state = self._fresh_dm_motor_state(name)
++            if state.status_code not in (0, 1) or state.fault_code:
++                raise RuntimeError(f"{name} reports status {state.status_code}, fault {state.fault_code}")
++            if state.status_code == 0:
++                disabled[name] = state
++
++        for index, name in enumerate(self.joint_names):
++            if name in disabled:
++                self._endpos_ctrl._q_target[index] = disabled[name].pos
++                self._endpos_ctrl._qd_target[index] = 0.0
++        if self._gripper_name in disabled:
++            position = self.validate_gripper_position(disabled[self._gripper_name].pos)
++            self._endpos_ctrl.set_gripper_target(position)
++            self._gripper_target_position = position
++
++        for name in disabled:
++            motor = self._robot._motor_map[name]
++            mode = Mode.MIT if name == self._gripper_name or self._arm_control_mode == "mit" else Mode.POS_VEL
++            motor.ensure_mode(mode, 1000)
++            motor.enable()
++            motor.request_feedback()
++            deadline = time.monotonic() + 0.5
++            while True:
++                self._robot_get_state(request_feedback=False)
++                state = self._fresh_dm_motor_state(name)
++                if state.status_code == 1 and not state.fault_code:
++                    break
++                if time.monotonic() >= deadline:
++                    raise RuntimeError(f"{name} did not report enabled after the enable command")
++                time.sleep(0.02)
++
++        self.require_enabled_motors(include_gripper=True)
++
++    def _fresh_dm_motor_state(self, name):
++        snapshot = self._robot._motor_map[name].get_state_snapshot()
++        if (snapshot is None or snapshot.state is None
++                or not 0 <= snapshot.feedback_age_s <= _DM_FEEDBACK_MAX_AGE_S):
++            raise RuntimeError(f"{name} has no fresh CAN feedback")
++        return snapshot.state
++
++    def require_enabled_motors(self, *, include_gripper=False) -> None:
++        if self.model_name != "dm":
++            return
++        self._robot_get_state(request_feedback=False)
++        names = self.joint_names + ([self._gripper_name] if include_gripper and self.has_gripper else [])
++        for name in names:
++            state = self._fresh_dm_motor_state(name)
++            if state.status_code != 1 or state.fault_code:
++                raise RuntimeError(f"{name} not enabled (status {state.status_code}, fault {state.fault_code})")
+ 
+     @_locked
+     def disable(self) -> None:
+@@ -412,6 +583,7 @@ class HardwareManager:
+     @_locked
+     def begin_trajectory_stream(self) -> None:
+         self._require_idle("trajectory stream")
++        self.require_enabled_motors()
+         self.start_endpos_control()
+         self.set_state_machine("TRAJ_RUNNING")
+ 
+@@ -440,7 +612,8 @@ class HardwareManager:
+         codes: list[int] = []
+         for name in self.joint_names:
+             try:
+-                st = self._robot._motor_map[name].get_state()
++                st = (self._fresh_dm_motor_state(name) if self.model_name == "dm"
++                      else self._robot._motor_map[name].get_state())
+                 codes.append(int(st.status_code if st is not None else 0))
+             except Exception:
+                 codes.append(0)
+@@ -561,20 +734,200 @@ class HardwareManager:
+     # ------------------------------------------------------------------
+ 
+     @_locked
+-    def set_gripper_target(self, position: float) -> None:
++    def set_gripper_target(self, position: float, *, max_effort: float = 0.0) -> None:
++        if self._gripper_limit_fault is not None:
++            raise RuntimeError(
++                f"gripper command blocked: {self._gripper_limit_fault}. "
++                "Clear the fault before moving the gripper.")
+         target = self.validate_gripper_position(position)
++        current = self._refresh_gripper_guard()
++        if self._gripper_limit_fault is not None:
++            raise RuntimeError(
++                f"gripper command blocked: {self._gripper_limit_fault}. "
++                "Clear the fault before moving the gripper.")
++        if self.model_name == "rs" and current is None:
++            raise RuntimeError("gripper position feedback is not ready")
++        grasp_command = None
++        if self.model_name == "rs" and self._gripper_grasp_torque_increment and max_effort != 0.0:
++            maximum = self._gripper_max_command_torque + self._gripper_grasp_torque_increment
++            if not np.isfinite(max_effort) or not 0.0 < max_effort <= maximum:
++                raise ValueError(f"RS grasp max_effort must be in (0, {maximum:.2f}] N·m")
++            if self._gripper_control_mode != "position" or current is None or target >= current:
++                raise ValueError("RS grasp effort requires a closing target and valid position feedback")
++            grasp_command = (target, max_effort)
+         self._begin_gripper_command(allow_endpos=True)
++        self.require_enabled_motors(include_gripper=True)
++        # MoveIt execution can leave the gripper in pos_vel; re-assert MIT so
++        # the following frames are honoured.
++        if not self._gripper_group.mode_mit():
++            raise RuntimeError("gripper did not enter mit mode")
++        self._gripper_grasp_command = grasp_command
++        self._rs_gripper_opening = self.model_name == "rs" and current is not None and target > current
++        self._rs_gripper_position_direction = None
++        if self.model_name == "rs" and grasp_command is None and self._gripper_control_mode == "position":
++            self._rs_gripper_position_direction = 1.0 if target >= current else -1.0
++        self._rs_gripper_settle_start = None
+         self._endpos_ctrl.set_gripper_target(target)
+-        self._gripper_group.send_mit(
+-            np.array([target], dtype=np.float64),
+-            kp=getattr(self._gripper_group, "_mit_kp"),
+-            kd=getattr(self._gripper_group, "_mit_kd"),
+-        )
++        self._send_limited_gripper_position(target)
+         self._gripper_target_position = target
++        self._gripper_active = True
+ 
+-    def wait_gripper_target(self, timeout: float = 3.0) -> bool:
+-        deadline = time.monotonic() + timeout
++    def _gripper_state_for_limit(self):
++        """Return fresh gripper feedback or None, for both driver models."""
++        motor = self._robot._motor_map[self._gripper_name]
++        if self.model_name == "dm":
++            try:
++                return self._fresh_dm_motor_state(self._gripper_name)
++            except RuntimeError:
++                return None
++        try:
++            state = motor.get_state()
++            if state is not None:
++                return state
++        except Exception:
++            pass
++        try:
++            from types import SimpleNamespace
++            position, velocity, torque, status = self.get_gripper_state()
++            return SimpleNamespace(pos=float(position), vel=float(velocity),
++                                   torque=float(torque), status_code=int(status),
++                                   fault_code=0)
++        except Exception:
++            return None
++
++    def _latch_gripper_fault(self, reason: str) -> None:
++        if self._gripper_limit_fault is None:
++            self._gripper_limit_fault = reason
++            self._node_log_gripper_fault(reason)
++
++    def _node_log_gripper_fault(self, reason: str) -> None:
++        print(f"[gripper-guard] {reason}", flush=True)
++
++    def _refresh_gripper_guard(self) -> float | None:
++        state = self._gripper_state_for_limit()
++        if state is None or getattr(state, "fault_code", 0):
++            return None
++        raw = float(state.pos)
++        if self._gripper_warmup > 0:
++            self._gripper_warmup -= 1
++            self._gripper_last_raw = raw
++            if self._gripper_warmup == 0:
++                settled = self._normalize_gripper_turn(raw)
++                self._gripper_unwrapped = settled
++                self._endpos_ctrl.set_gripper_target(settled)
++                self._gripper_target_position = settled
++                print(f"[gripper-guard] startup settled at {settled:.3f} rad", flush=True)
++            return None
++        unwrapped, fault = unwrap_gripper_position(
++            raw, self._gripper_last_raw, self._gripper_unwrapped,
++            self._gripper_position_lower, self._gripper_position_upper,
++        )
++        self._gripper_last_raw = raw
++        self._gripper_unwrapped = unwrapped
++        if fault is not None:
++            self._latch_gripper_fault(fault)
++        return unwrapped
++
++    def gripper_guard_fault(self) -> str | None:
++        return self._gripper_limit_fault
++
++    def _normalize_gripper_turn(self, position: float) -> float:
++        """Map one extra-turn encoder reading back onto the jaw travel."""
++        lower, upper = self._gripper_position_lower, self._gripper_position_upper
++        if lower <= position <= upper:
++            return position
++        for turns in (1, -1):
++            candidate = position + turns * 2.0 * math.pi
++            if lower <= candidate <= upper:
++                return candidate
++        return position
++
++    def _send_limited_gripper_position(self, target: float) -> None:
++        motor = self._robot._motor_map[self._gripper_name]
++        limit = self._gripper_max_command_torque
++        torque = 0.0
++        position_in_tolerance = False
++        state = self._gripper_state_for_limit()
++        position = self._refresh_gripper_guard()
++        if not self._gripper_active or self._gripper_limit_fault is not None or position is None:
++            self._rs_gripper_settle_start = None
++            motor.send_mit(0.0, 0.0, 0.0, 0.0, 0.0)
++            return
++        if (self._gripper_control_mode == "force" and not self._rs_gripper_opening
++                and state is not None and not getattr(state, "fault_code", 0)):
++            error = target - position
++            if error < -self._gripper_force_deadband:
++                # Closing uses pure torque. Positive torque closes on this unit.
++                torque = limit if position > self._gripper_position_lower + self._gripper_force_deadband else 0.0
++                motor.send_mit(0.0, 0.0, 0.0, 0.0, torque)
++                return
++            if abs(error) <= self._gripper_force_deadband:
++                motor.send_mit(0.0, 0.0, 0.0, 0.0, 0.0)
++                return
++        # Opening and holding use the position loop, still torque-capped.
++        if state is not None and not getattr(state, "fault_code", 0):
++            velocity = float(state.vel)
++            if np.isfinite([position, velocity]).all():
++                kp = float(self._gripper_group._mit_kp[0]) if self._gripper_kp is None else self._gripper_kp
++                kd = float(self._gripper_group._mit_kd[0]) if self._gripper_kd is None else self._gripper_kd
++                clipped = float(np.clip(target, self._gripper_position_lower, self._gripper_position_upper))
++                grasp = self._gripper_grasp_command
++                grasp_effort = grasp[1] if grasp is not None and target == grasp[0] and target < position else None
++                if self._gripper_max_step is not None:
++                    max_step = self._gripper_max_step
++                    if grasp_effort is not None and kp > 0:
++                        max_step += max(0.0, grasp_effort - limit) / kp
++                    clipped = position + float(np.clip(clipped - position,
++                                                       -max_step, self._gripper_max_step))
++                ceiling = limit
++                closing_ceiling = grasp_effort if grasp_effort is not None else ceiling
++                if abs(velocity) < self._gripper_hold_velocity:
++                    ceiling = min(limit, self._gripper_hold_torque)
++                    if grasp_effort is not None:
++                        closing_ceiling = min(grasp_effort, self._gripper_hold_torque + self._gripper_grasp_torque_increment)
++                    else:
++                        closing_ceiling = ceiling
++                position_torque = kp * (clipped - position) - kd * velocity
++                direction = self._rs_gripper_position_direction
++                if direction is not None:
++                    error = target - position
++                    speed_limit = float(np.clip(
++                        _RS_GRIPPER_OPEN_APPROACH_GAIN * direction * error,
++                        _RS_GRIPPER_OPEN_MIN_SPEED_RAD_S,
++                        _RS_GRIPPER_OPEN_MAX_SPEED_RAD_S,
++                    ))
++                    # Keep the position-loop torque available at rest and brake
++                    # when moving too fast in the commanded direction.
++                    speed_limited_torque = limit * (1.0 - direction * velocity / speed_limit)
++                    position_torque = direction * min(direction * position_torque, speed_limited_torque)
++                    if direction > 0:
++                        closing_ceiling = min(closing_ceiling, _RS_GRIPPER_OPEN_MAX_BRAKE_NM)
++                    else:
++                        ceiling = min(ceiling, _RS_GRIPPER_OPEN_MAX_BRAKE_NM)
++                    position_in_tolerance = abs(error) <= _RS_GRIPPER_POSITION_TOLERANCE_RAD
++                torque = float(np.clip(position_torque, -closing_ceiling, ceiling))
++        if not position_in_tolerance:
++            self._rs_gripper_settle_start = None
++        else:
++            start = self._rs_gripper_settle_start
++            # Use displacement over the settling interval so single-sample
++            # motor velocity jitter cannot prevent a stationary goal from settling.
++            if start is None or abs(position - start[1]) > _RS_GRIPPER_SETTLE_DRIFT_RAD:
++                self._rs_gripper_settle_start = (time.monotonic(), position)
++        self._pos_dbg = getattr(self, "_pos_dbg", 0) + 1
++        if self._pos_dbg % 40 == 1:
++            print(f"[grip-pos] target={target:.3f} pos={position:.3f} tau={torque:+.3f} "
++                  f"opening_only={self._rs_gripper_opening}", flush=True)
++        motor.send_mit(0.0, 0.0, 0.0, 0.0, torque)
++
++    def gripper_motion_timeout(self, default: float) -> float:
++        return _RS_GRIPPER_OPEN_TIMEOUT_S if self._rs_gripper_position_direction is not None else default
++
++    def wait_gripper_target(self, timeout: float | None = None) -> bool:
++        deadline = time.monotonic() + (self.gripper_motion_timeout(3.0) if timeout is None else timeout)
+         while time.monotonic() < deadline:
++            if self._gripper_limit_fault is not None:
++                raise RuntimeError(self._gripper_limit_fault)
+             if self.gripper_reached_target():
+                 return True
+             time.sleep(0.02)
+@@ -583,15 +936,26 @@ class HardwareManager:
+     def set_gripper_position(
+         self,
+         position: float,
+-        timeout: float = 3.0,
++        timeout: float | None = None,
++        *,
++        max_effort: float = 0.0,
+     ) -> tuple[bool, float]:
+-        self.set_gripper_target(position)
++        self.set_gripper_target(position, max_effort=max_effort)
+         reached = self.wait_gripper_target(timeout)
+         return reached, self.get_gripper_state()[0]
+ 
+     def get_gripper_state(self) -> tuple[float, float, float, int]:
+         if not self.has_gripper or not self._gripper_name:
+             return 0.0, 0.0, 0.0, 0
++        if self.model_name == "dm":
++            self._gripper_group.get_positions(request_feedback=False)
++            try:
++                state = self._fresh_dm_motor_state(self._gripper_name)
++            except RuntimeError:
++                # Keep JointState numeric while marking cached feedback unavailable.
++                cached = self._robot._motor_map[self._gripper_name].get_state()
++                return (float(cached.pos) if cached is not None else 0.0), 0.0, 0.0, 0
++            return float(state.pos), float(state.vel), float(state.torq), int(state.status_code)
+         pos = float(self._gripper_group.get_positions()[0])
+         vel = float(self._gripper_group.get_velocities(request_feedback=False)[0])
+         status = 0
+@@ -606,9 +970,19 @@ class HardwareManager:
+         return float(pos), float(vel), float(torque), status
+ 
+     def gripper_reached_target(self) -> bool:
++        if self._gripper_limit_fault is not None:
++            return False
+         if self._gripper_target_position is None:
+             return True
++        if self._rs_gripper_position_direction is not None:
++            start = self._rs_gripper_settle_start
++            return start is not None and time.monotonic() - start[0] >= _RS_GRIPPER_SETTLE_S
+         pos = self.get_gripper_state()[0]
++        if self.model_name == "rs":
++            # The rs-00 encoder can report one extra turn, so compare on the
++            # same turn as the commanded target instead of the raw count.
++            target = self._gripper_target_position
++            pos = pos + 2.0 * math.pi * round((target - pos) / (2.0 * math.pi))
+         return abs(pos - self._gripper_target_position) < _GRIPPER_GOAL_TOLERANCE_RAD
+ 
+     @_locked
+@@ -733,8 +1107,15 @@ class HardwareManager:
              self._arm_group.mode_pos_vel()
          self._arm_group.enable()
          if self.has_gripper:
@@ -186,11 +731,20 @@ index 3522885..769eaf6 100644
          self.declare_parameter("hardware_config", "")
          self.declare_parameter("model", "")
 diff --git a/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py b/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
-index 47f92b2..e6661b4 100644
+index 47f92b2..0e51fd6 100644
 --- a/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
 +++ b/src/rebotarmcontroller/rebotarmcontroller/ros_actions.py
-@@ -158,6 +158,22 @@ class ArmActions:
-             result.error_string = "point positions length must match joint_names"
+@@ -152,14 +152,33 @@ class ArmActions:
+             return result
+ 
+         targets = [np.array(point.positions, dtype=np.float64) for point in trajectory.points]
+-        if any(len(target) != len(self._hardware.joint_names) for target in targets):
++        if any(len(target) != len(self._hardware.joint_names) or not np.isfinite(target).all()
++               for target in targets):
+             goal_handle.abort()
+             result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+-            result.error_string = "point positions length must match joint_names"
++            result.error_string = "point positions must be finite and match joint_names"
              return result
  
 +        lower, upper = self._hardware.joint_limits()
@@ -209,38 +763,308 @@ index 47f92b2..e6661b4 100644
 +                result.error_string = f"target outside URDF limits: {bad}"
 +                return result
 +
++        streaming = False
          try:
              self._hardware.begin_trajectory_stream()
++            streaming = True
              self._node.publish_arm_status()
-@@ -219,6 +235,31 @@ class ArmActions:
+             start = time.monotonic()
+             point_times = [
+@@ -191,6 +210,7 @@ class ArmActions:
+                     now = time.monotonic() - start
+                     ratio = 1.0 if t1 <= t0 else max(0.0, min(1.0, (now - t0) / (t1 - t0)))
+                     target = q0 + (q1 - q0) * ratio
++                    self._hardware.require_enabled_motors()
+                     self._hardware.set_joint_position_target(target)
+ 
+                     positions = self._hardware.get_joint_positions()
+@@ -219,14 +239,47 @@ class ArmActions:
                          break
                      time.sleep(0.02)
  
-+            # Do not report success unless the arm actually reached the final
-+            # target.  A stalled/faulted motor used to leave the goal marked
-+            # successful while the joint was still far away.
-+            final_target = targets[-1].copy()
-+            tolerance = 0.05  # rad
-+            settle_deadline = time.monotonic() + 1.0
-+            positions = self._hardware.get_joint_positions()
-+            while time.monotonic() < settle_deadline:
++            final_target = targets[-1]
++            self._hardware.require_enabled_motors()
++            self._hardware.set_joint_position_target(final_target)
++            tolerances = np.full(len(joint_names), 0.05)
++            for tolerance in goal.goal_tolerance:
++                if tolerance.name in joint_names and tolerance.position != 0.0:
++                    tolerances[joint_names.index(tolerance.name)] = (
++                        np.inf if tolerance.position == -1.0 else tolerance.position
++                    )
++            settling_time = goal.goal_time_tolerance.sec + goal.goal_time_tolerance.nanosec * 1e-9
++            deadline = time.monotonic() + (settling_time or 1.0)
++            while self._hardware.state_machine == "TRAJ_RUNNING":
++                if goal_handle.is_cancel_requested:
++                    self._hardware.hold_current_position()
++                    goal_handle.canceled()
++                    return result
++                self._hardware.require_enabled_motors()
 +                positions = self._hardware.get_joint_positions()
-+                if np.max(np.abs(final_target - positions)) <= tolerance:
++                errors = np.abs(final_target - positions)
++                if np.all(errors <= tolerances):
 +                    break
-+                time.sleep(0.05)
-+            residual = final_target - positions
-+            if np.max(np.abs(residual)) > tolerance:
-+                self._hardware.hold_current_position()
-+                goal_handle.abort()
-+                result.error_code = (
-+                    FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
-+                )
-+                result.error_string = (
-+                    "joint target not reached: "
-+                    f"residual={[round(float(v), 3) for v in residual]}"
-+                )
-+                return result
++                if time.monotonic() >= deadline:
++                    self._hardware.hold_current_position()
++                    goal_handle.abort()
++                    result.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED
++                    result.error_string = f"joint position errors (rad): {np.round(errors, 3).tolist()}"
++                    return result
++                time.sleep(0.02)
++            else:
++                raise RuntimeError("trajectory preempted before reaching target")
 +
          except Exception as exc:
-             self._hardware.hold_current_position()
+-            self._hardware.hold_current_position()
++            if streaming:
++                self._hardware.hold_current_position()
              goal_handle.abort()
+             result.error_code = FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
+             result.error_string = f"execution failed: {exc}"
++            self._node.get_logger().warn(result.error_string)
+             return result
+         finally:
+-            if self._hardware.state_machine != "SAFE_HOMING":
++            if streaming and self._hardware.state_machine != "SAFE_HOMING":
+                 self._hardware.set_state_machine("IDLE")
+                 self._node.publish_arm_status()
+ 
+@@ -235,7 +288,7 @@ class ArmActions:
+         positions = self._hardware.get_joint_positions()
+         velocities = self._hardware.get_joint_velocities()
+         result.error_string = (
+-            "joint target accepted "
++            "joint target reached "
+             f"positions={[float(v) for v in positions]} "
+             f"velocities={[float(v) for v in velocities]}"
+         )
+@@ -259,7 +312,8 @@ class ArmActions:
+         start = time.monotonic()
+         last_pos = self._hardware.get_gripper_state()[0]
+         stalled = False
+-        while time.monotonic() - start < 5.0:
++        timeout = self._hardware.gripper_motion_timeout(5.0)
++        while time.monotonic() - start < timeout:
+             if goal_handle.is_cancel_requested:
+                 goal_handle.canceled()
+                 pos, _, effort, _ = self._hardware.get_gripper_state()
+@@ -269,7 +323,15 @@ class ArmActions:
+                 result.reached_goal = False
+                 return result
+ 
+-            pos, _, effort, _ = self._hardware.get_gripper_state()
++            pos, _, effort, status = self._hardware.get_gripper_state()
++            if self._hardware.model_name == "dm" and status != 1:
++                goal_handle.abort()
++                result.position = pos
++                result.effort = effort
++                self._node.get_logger().warn(f"gripper command interrupted: motor status {status}")
++                return result
++            if self._hardware.gripper_guard_fault() is not None:
++                break
+             reached = self._hardware.gripper_reached_target()
+             stalled = abs(pos - last_pos) < 1e-4 and abs(effort) >= float(goal.max_effort)
+             feedback.position = pos
+@@ -287,5 +349,8 @@ class ArmActions:
+         result.effort = effort
+         result.stalled = stalled
+         result.reached_goal = self._hardware.gripper_reached_target()
+-        goal_handle.succeed()
++        if self._hardware.gripper_guard_fault() is not None:
++            goal_handle.abort()
++        else:
++            goal_handle.succeed()
+         return result
+diff --git a/src/rebotarmcontroller/rebotarmcontroller/ros_publishers.py b/src/rebotarmcontroller/rebotarmcontroller/ros_publishers.py
+index aa8a722..5312a05 100644
+--- a/src/rebotarmcontroller/rebotarmcontroller/ros_publishers.py
++++ b/src/rebotarmcontroller/rebotarmcontroller/ros_publishers.py
+@@ -62,6 +62,9 @@ class JointStatePublisher:
+             self.publish,
+             callback_group=node.reentrant_group,
+         )
++        self._status_timer = node.create_timer(
++            1.0, self.publish_status, callback_group=node.reentrant_group,
++        )
+         self.publish_status()
+ 
+     def publish(self) -> None:
+diff --git a/src/rebotarmcontroller/rebotarmcontroller/ros_services.py b/src/rebotarmcontroller/rebotarmcontroller/ros_services.py
+index 85db557..8390280 100644
+--- a/src/rebotarmcontroller/rebotarmcontroller/ros_services.py
++++ b/src/rebotarmcontroller/rebotarmcontroller/ros_services.py
+@@ -37,6 +37,7 @@ class ArmServices:
+             (SetGripper, "gripper/set", self.set_gripper, node.reentrant_group),
+             (GripperCommand, "gripper/open", self.open_gripper, node.slow_group),
+             (GripperCommand, "gripper/close", self.close_gripper, node.slow_group),
++            (Trigger, "gripper/clear_fault", self.clear_gripper_fault, node.slow_group),
+         )
+         for srv_type, name, handler, group in services:
+             node.create_service(
+@@ -67,6 +68,12 @@ class ArmServices:
+ 
+         return self._run(response, action, "disabled", read_hardware=False)
+ 
++    def clear_gripper_fault(self, _request, response):
++        def action():
++            self._hardware.clear_gripper_fault()
++
++        return self._run(response, action, "gripper fault cleared")
++
+     def safe_home(self, _request, response):
+         return self._run(response, self._hardware.safe_home, "safe_home complete")
+ 
+@@ -112,6 +119,7 @@ class ArmServices:
+         try:
+             reached, reached_position = self._hardware.set_gripper_position(
+                 request.position,
++                max_effort=request.max_effort,
+             )
+             response.success = bool(reached)
+             response.reached_position = float(reached_position)
+@@ -139,7 +147,7 @@ class ArmServices:
+             )
+             success, position = self._hardware.set_gripper_position(
+                 target,
+-                timeout=request.timeout if request.timeout > 0.0 else 3.0,
++                timeout=request.timeout if request.timeout > 0.0 else None,
+             )
+             response.success = bool(success)
+             response.reached_position = float(position)
+diff --git a/src/rebotarmcontroller/test/test_hardware_manager.py b/src/rebotarmcontroller/test/test_hardware_manager.py
+index a746d90..0036458 100644
+--- a/src/rebotarmcontroller/test/test_hardware_manager.py
++++ b/src/rebotarmcontroller/test/test_hardware_manager.py
+@@ -1,5 +1,8 @@
+ import math
++import threading
++from types import SimpleNamespace
+ import unittest
++from unittest.mock import Mock, patch
+ 
+ from rebotarmcontroller.hardware_manager import HardwareManager
+ 
+@@ -57,5 +60,124 @@ class GripperPositionLimitTest(unittest.TestCase):
+                     self._hardware(open_position, close_position)
+ 
+ 
++class DmMotorFeedbackTest(unittest.TestCase):
++    def setUp(self):
++        self.hardware = object.__new__(HardwareManager)
++        self.hardware.model_name = "dm"
++        self.hardware._cmd_lock = threading.RLock()
++        self.hardware._arm_group = SimpleNamespace(joint_names=["joint5"])
++        self.hardware._gripper_name = "gripper"
++        self.hardware._arm_control_mode = "posvel"
++        self.hardware._endpos_ctrl = SimpleNamespace(_q_target=[1.0], _qd_target=[0.5])
++        self.hardware._robot_get_state = Mock()
++        self.hardware.start_endpos_control = Mock()
++        self.motor = Mock()
++        self.gripper = Mock()
++        self.hardware._robot = SimpleNamespace(
++            has_gripper=True, _motor_map={"joint5": self.motor, "gripper": self.gripper}
++        )
++        self.gripper.get_state_snapshot.return_value = self.snapshot(1)
++
++    @staticmethod
++    def snapshot(status, age=0.01):
++        return SimpleNamespace(
++            feedback_age_s=age,
++            state=SimpleNamespace(status_code=status, fault_code=0, pos=0.47),
++        )
++
++    def test_enable_uses_measured_hold_and_reenables_disabled_motor(self):
++        self.motor.get_state_snapshot.side_effect = [
++            self.snapshot(0), self.snapshot(1), self.snapshot(1),
++        ]
++
++        def check_hold_at_enable():
++            self.assertEqual(self.hardware._endpos_ctrl._q_target, [0.47])
++            self.assertEqual(self.hardware._endpos_ctrl._qd_target, [0.0])
++
++        self.motor.enable.side_effect = check_hold_at_enable
++        self.hardware.enable()
++        self.motor.enable.assert_called_once()
++        self.gripper.enable.assert_not_called()
++
++    def test_stale_enabled_feedback_blocks_motion(self):
++        self.motor.get_state_snapshot.return_value = self.snapshot(1, age=0.25)
++        with self.assertRaisesRegex(RuntimeError, "joint5 has no fresh CAN feedback"):
++            self.hardware.require_enabled_motors()
++
++    def test_disabled_feedback_blocks_motion(self):
++        self.motor.get_state_snapshot.return_value = self.snapshot(0)
++        with self.assertRaisesRegex(RuntimeError, "joint5 not enabled"):
++            self.hardware.require_enabled_motors()
++
++
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class RSGripperOpeningTest(unittest.TestCase):
++    def setUp(self):
++        self.hardware = object.__new__(HardwareManager)
++        hardware = self.hardware
++        self.motor = Mock()
++        hardware._robot = SimpleNamespace(_motor_map={"gripper": self.motor})
++        hardware._gripper_name = "gripper"
++        hardware._gripper_max_command_torque = 0.45
++        hardware._gripper_active = True
++        hardware._gripper_limit_fault = None
++        hardware._gripper_control_mode = "position"
++        hardware._rs_gripper_opening = True
++        hardware._rs_gripper_position_direction = 1.0
++        hardware._rs_gripper_settle_start = None
++        hardware._gripper_kp = 12.0
++        hardware._gripper_kd = 0.05
++        hardware._gripper_position_lower = 0.0
++        hardware._gripper_position_upper = 4.712
++        hardware._gripper_grasp_command = None
++        hardware._gripper_max_step = 0.035
++        hardware._gripper_hold_velocity = 0.05
++        hardware._gripper_hold_torque = 0.40
++        hardware._gripper_target_position = 4.5
++        hardware._gripper_state_for_limit = Mock()
++        hardware._refresh_gripper_guard = Mock()
++
++    def send_feedback(self, position, velocity):
++        self.hardware._gripper_state_for_limit.return_value = SimpleNamespace(vel=velocity)
++        self.hardware._refresh_gripper_guard.return_value = position
++        self.hardware._send_limited_gripper_position(self.hardware._gripper_target_position)
++        return self.motor.send_mit.call_args.args[-1]
++
++    def test_opening_slows_down_before_target(self):
++        self.assertGreater(self.send_feedback(2.0, 0.5), 0.0)
++        self.assertLess(self.send_feedback(4.35, 0.5), 0.0)
++        self.assertGreaterEqual(self.send_feedback(4.45, 2.0), -0.20)
++        self.assertLess(self.send_feedback(4.53, 0.0), 0.0)
++
++    def test_opening_can_overcome_static_friction_in_the_approach(self):
++        self.assertGreater(self.send_feedback(4.30, 0.0), 0.29)
++        self.assertGreater(self.send_feedback(4.46, 0.0), 0.29)
++
++    def test_opening_requires_continuous_settle_and_no_fault(self):
++        with patch("rebotarmcontroller.hardware_manager.time.monotonic") as clock:
++            clock.return_value = 10.0
++            self.send_feedback(4.49, 0.4)
++            self.assertFalse(self.hardware.gripper_reached_target())
++            self.send_feedback(4.49, 0.0)
++            clock.return_value = 10.20
++            self.assertFalse(self.hardware.gripper_reached_target())
++            self.send_feedback(4.51, 0.0)
++            self.assertFalse(self.hardware.gripper_reached_target())
++            clock.return_value = 10.50
++            self.send_feedback(4.51, -0.10)
++            self.assertTrue(self.hardware.gripper_reached_target())
++            self.hardware._gripper_limit_fault = "out of travel"
++            self.assertEqual(self.send_feedback(4.75, 0.4), 0.0)
++            self.assertFalse(self.hardware.gripper_reached_target())
++            with self.assertRaisesRegex(RuntimeError, "out of travel"):
++                self.hardware.wait_gripper_target()
++
++    def test_closing_brakes_before_zero(self):
++        self.hardware._rs_gripper_opening = False
++        self.hardware._rs_gripper_position_direction = -1.0
++        self.hardware._gripper_target_position = 0.0
++        self.assertLess(self.send_feedback(0.4, 0.0), 0.0)
++        self.assertGreater(self.send_feedback(0.1, -0.5), 0.0)
